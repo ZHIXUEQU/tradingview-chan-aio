@@ -9,6 +9,7 @@ import {
 } from "@/lib/datafeed";
 import { createLadderMaIndicator } from "@/lib/indicators/ladder-ma";
 import { createMarIndicator } from "@/lib/indicators/mar";
+import { createMrmcIndicator } from "@/lib/indicators/mrmc";
 import {
   CHAN_THEORY_STUDY_NAME,
   createChanTheoryPlaceholder,
@@ -197,6 +198,7 @@ export default function TradingViewChart({
           return Promise.resolve([
             createLadderMaIndicator(PineJS as never),
             createMarIndicator(PineJS as never),
+            createMrmcIndicator(PineJS as never),
             createChanTheoryPlaceholder(PineJS as never),
             createPivotSrPlaceholder(PineJS as never),
           ]);
