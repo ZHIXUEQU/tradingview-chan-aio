@@ -1,36 +1,45 @@
 /**
- * Persist the last chart layout in localStorage.
+ * Persist the user's last chart preferences in localStorage.
  *
- * TradingView serializes the whole chart (symbol, resolution, studies and
- * their inputs) into one content blob. We only keep a single "last layout"
- * record, so the next visit reopens exactly what was on screen.
+ * We deliberately store the symbol, resolution and a study template instead
+ * of the whole serialized layout. The low-level layout blob (`saved_data`)
+ * is tied to the library's internal schema and, when replayed on its own,
+ * can leave the chart without `panes` and crash on startup. A study template
+ * is the documented, stable way to restore indicators (including custom ones
+ * such as MRMC and their inputs) across visits.
  */
 
-export const CHART_LAYOUT_STORAGE_KEY = "tv-chan.chart-layout.v1";
+/** v2 key. The v1 key held full layouts and is intentionally not read. */
+export const CHART_PREFS_STORAGE_KEY = "tv-chan.chart-prefs.v2";
 
-export const LAST_LAYOUT_ID = "last";
-export const LAST_LAYOUT_NAME = "Last layout";
+/** Old full-layout key; removed on sight to stop it crashing old sessions. */
+const LEGACY_LAYOUT_STORAGE_KEY = "tv-chan.chart-layout.v1";
 
-export type StoredChartLayout = {
-  id: string;
-  name: string;
+export type StoredChartPrefs = {
+  version: 2;
   symbol: string;
   resolution: string;
-  content: string;
-  timestamp: number;
+  /** Study template returned by `chart.createStudyTemplate()`. */
+  studyTemplate: object | null;
+  updatedAt: number;
 };
 
-export function readStoredLayout(): StoredChartLayout | null {
+export function readChartPrefs(): StoredChartPrefs | null {
   if (typeof window === "undefined") return null;
 
+  // Drop the old layout blob so it can never be fed back into the library.
   try {
-    const raw = window.localStorage.getItem(CHART_LAYOUT_STORAGE_KEY);
+    window.localStorage.removeItem(LEGACY_LAYOUT_STORAGE_KEY);
+  } catch {
+    // Ignore: storage may be disabled.
+  }
+
+  try {
+    const raw = window.localStorage.getItem(CHART_PREFS_STORAGE_KEY);
     if (!raw) return null;
 
-    const parsed = JSON.parse(raw) as Partial<StoredChartLayout>;
+    const parsed = JSON.parse(raw) as Partial<StoredChartPrefs>;
     if (
-      typeof parsed.content !== "string" ||
-      parsed.content.length === 0 ||
       typeof parsed.symbol !== "string" ||
       typeof parsed.resolution !== "string"
     ) {
@@ -38,37 +47,38 @@ export function readStoredLayout(): StoredChartLayout | null {
     }
 
     return {
-      id: LAST_LAYOUT_ID,
-      name: LAST_LAYOUT_NAME,
+      version: 2,
       symbol: parsed.symbol,
       resolution: parsed.resolution,
-      content: parsed.content,
-      timestamp: typeof parsed.timestamp === "number" ? parsed.timestamp : 0,
+      studyTemplate:
+        parsed.studyTemplate && typeof parsed.studyTemplate === "object"
+          ? parsed.studyTemplate
+          : null,
+      updatedAt:
+        typeof parsed.updatedAt === "number" ? parsed.updatedAt : 0,
     };
   } catch (error) {
-    console.warn("[ChartLayout] failed to read saved layout", error);
+    console.warn("[ChartPrefs] failed to read saved prefs", error);
     return null;
   }
 }
 
-export function writeStoredLayout(layout: StoredChartLayout): void {
-  window.localStorage.setItem(CHART_LAYOUT_STORAGE_KEY, JSON.stringify(layout));
-}
-
-export function removeStoredLayout(): void {
-  window.localStorage.removeItem(CHART_LAYOUT_STORAGE_KEY);
-}
-
-/**
- * Parse the content blob the library hands back from `widget.save()`.
- * It is either a JSON string or an already-parsed object.
- */
-export function parseLayoutState(content: string): object | null {
+export function writeChartPrefs(prefs: StoredChartPrefs): void {
   try {
-    const parsed = JSON.parse(content) as unknown;
-    if (parsed && typeof parsed === "object") return parsed;
+    window.localStorage.setItem(
+      CHART_PREFS_STORAGE_KEY,
+      JSON.stringify(prefs),
+    );
   } catch (error) {
-    console.warn("[ChartLayout] saved content is not valid JSON", error);
+    console.warn("[ChartPrefs] failed to save prefs", error);
   }
-  return null;
+}
+
+export function clearChartPrefs(): void {
+  try {
+    window.localStorage.removeItem(CHART_PREFS_STORAGE_KEY);
+    window.localStorage.removeItem(LEGACY_LAYOUT_STORAGE_KEY);
+  } catch {
+    // Ignore.
+  }
 }

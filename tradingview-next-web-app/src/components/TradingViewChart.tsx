@@ -36,13 +36,8 @@ import {
   type ShapeId,
 } from "@/lib/chan-shapes";
 import {
-  LAST_LAYOUT_ID,
-  LAST_LAYOUT_NAME,
-  parseLayoutState,
-  readStoredLayout,
-  removeStoredLayout,
-  writeStoredLayout,
-  type StoredChartLayout,
+  readChartPrefs,
+  writeChartPrefs,
 } from "@/lib/chart-layout-storage";
 
 declare global {
@@ -75,9 +70,13 @@ declare global {
             forceOverlay?: boolean,
             lock?: boolean,
           ) => string | Promise<string>;
+          createStudyTemplate: (options: {
+            saveSymbol?: boolean;
+            saveInterval?: boolean;
+          }) => object;
+          applyStudyTemplate: (template: object) => void;
         };
 
-        save: (callback: (state: object) => void) => void;
         subscribe: (event: string, callback: () => void) => void;
         unsubscribe?: (event: string, callback: () => void) => void;
 
@@ -99,7 +98,7 @@ const CHART_CONTAINER_ID = "tv_chart_container";
 const STUDY_POLL_MS = 800;
 
 /** Debounce window for persisting the chart layout after a user change. */
-const LAYOUT_SAVE_DEBOUNCE_MS = 800;
+const PREFS_SAVE_DEBOUNCE_MS = 800;
 
 function formatUtcForChanShapes(timestampMs: number): string {
   const parts = new Intl.DateTimeFormat("en-CA", {
@@ -162,64 +161,6 @@ function loadChartingLibrary(): Promise<void> {
   });
 }
 
-/**
- * High-level save/load adapter backed by a single localStorage record.
- * The library calls these when the user uses the header save/load UI.
- * Automatic persistence uses `widget.save()` directly so it never prompts.
- */
-function createLocalStorageSaveAdapter() {
-  const empty = async () => undefined;
-
-  return {
-    getAllCharts: async () => {
-      const layout = readStoredLayout();
-      return layout ? [toChartMeta(layout)] : [];
-    },
-    removeChart: async () => {
-      removeStoredLayout();
-    },
-    saveChart: async (chartData: {
-      name: string;
-      symbol: string;
-      resolution: string;
-      content: string;
-    }) => {
-      writeStoredLayout({
-        id: LAST_LAYOUT_ID,
-        name: chartData.name || LAST_LAYOUT_NAME,
-        symbol: chartData.symbol,
-        resolution: chartData.resolution,
-        content: chartData.content,
-        timestamp: Math.floor(Date.now() / 1000),
-      });
-      return LAST_LAYOUT_ID;
-    },
-    getChartContent: async () => readStoredLayout()?.content ?? "",
-    getAllStudyTemplates: async () => [],
-    removeStudyTemplate: empty,
-    saveStudyTemplate: empty,
-    getStudyTemplateContent: async () => "",
-    getDrawingTemplates: async () => [],
-    loadDrawingTemplate: async () => "",
-    removeDrawingTemplate: empty,
-    saveDrawingTemplate: empty,
-    getChartTemplateContent: async () => ({}),
-    getAllChartTemplates: async () => [],
-    saveChartTemplate: empty,
-    removeChartTemplate: empty,
-  };
-}
-
-function toChartMeta(layout: StoredChartLayout) {
-  return {
-    id: layout.id,
-    name: layout.name,
-    symbol: layout.symbol,
-    resolution: layout.resolution,
-    timestamp: layout.timestamp,
-  };
-}
-
 export default function TradingViewChart({
   symbol,
   interval,
@@ -230,7 +171,7 @@ export default function TradingViewChart({
     let disposed = false;
     let pollTimer: number | null = null;
     let visibleRangeRefreshTimer: number | null = null;
-    let layoutSaveTimer: number | null = null;
+    let prefsSaveTimer: number | null = null;
 
     // Per-overlay state: shape IDs and whether the study is currently active.
     const chanShapeIds: ShapeId[] = [];
@@ -253,10 +194,15 @@ export default function TradingViewChart({
       widgetRef.current?.remove();
       widgetRef.current = null;
 
-      const storedLayout = readStoredLayout();
-      const savedState = storedLayout
-        ? parseLayoutState(storedLayout.content)
-        : null;
+      const storedPrefs = readChartPrefs();
+      const restoreSymbol =
+        storedPrefs?.symbol?.trim().toUpperCase() ||
+        symbol.trim().toUpperCase() ||
+        "QQQ";
+      const restoreInterval =
+        storedPrefs && isSupportedResolution(storedPrefs.resolution)
+          ? storedPrefs.resolution
+          : interval;
 
       const widget = new window.TradingView.widget({
         container: CHART_CONTAINER_ID,
@@ -264,14 +210,8 @@ export default function TradingViewChart({
 
         datafeed: createTvDatafeed(),
 
-        // A restored layout already carries its own symbol and resolution.
-        // Passing symbol here would override that saved symbol.
-        ...(savedState
-          ? { saved_data: savedState }
-          : {
-              symbol: symbol.trim().toUpperCase() || "QQQ",
-              interval,
-            }),
+        symbol: restoreSymbol,
+        interval: restoreInterval,
 
         timezone: NY_TZ,
         locale: "en",
@@ -280,11 +220,8 @@ export default function TradingViewChart({
         fullscreen: false,
         theme: "dark",
 
-        // Header save/load talks to this adapter; it writes one localStorage record.
-        client_id: "tradingview-chan",
-        user_id: "local",
+        // Throttles `onAutoSaveNeeded`, which drives our local persistence.
         auto_save_delay: 1,
-        save_load_adapter: createLocalStorageSaveAdapter(),
 
         custom_indicators_getter: (PineJS: unknown) => {
           return Promise.resolve([
@@ -306,6 +243,9 @@ export default function TradingViewChart({
         disabled_features: [
           "use_localstorage_for_settings",
           "pre_post_market_sessions",
+          // The built-in layout save/load replays a schema-bound blob that
+          // breaks single-chart restore. Persistence is handled locally.
+          "header_saveload",
           "study_templates",
           "timeframes_toolbar",
           "create_volume_indicator_by_default",
@@ -339,9 +279,29 @@ export default function TradingViewChart({
 
         const chart = widget.activeChart();
 
-        // First visit has no saved layout, so seed the default study.
-        // A restored layout already contains whatever the user last chose.
-        if (!savedState) {
+        // Restore the indicators the user last had, or seed the default study
+        // on the very first visit. A study template is schema-stable and keeps
+        // custom indicators (MRMC, Ladder, ...) and their inputs intact.
+        const restoredTemplate = storedPrefs?.studyTemplate ?? null;
+        if (restoredTemplate) {
+          try {
+            chart.applyStudyTemplate(restoredTemplate);
+            console.info("[TradingView] restored study template from last visit.");
+          } catch (error) {
+            console.error(
+              "[TradingView] Failed to restore study template, seeding default:",
+              error,
+            );
+            try {
+              chart.createStudy("Realtime Ladder + MA", true, false);
+            } catch (seedError) {
+              console.error(
+                "[TradingView] Failed to add Realtime Ladder + MA study:",
+                seedError,
+              );
+            }
+          }
+        } else {
           try {
             chart.createStudy("Realtime Ladder + MA", true, false);
             console.info("[TradingView] Realtime Ladder + MA study added.");
@@ -351,41 +311,40 @@ export default function TradingViewChart({
               error,
             );
           }
-        } else {
-          console.info("[TradingView] restored last layout", {
-            symbol: storedLayout?.symbol,
-            resolution: storedLayout?.resolution,
-          });
         }
 
-        const persistLayout = () => {
+        const persistPrefs = () => {
           if (disposed) return;
-          widget.save((state) => {
-            if (disposed) return;
-            writeStoredLayout({
-              id: LAST_LAYOUT_ID,
-              name: LAST_LAYOUT_NAME,
+          try {
+            const studyTemplate = chart.createStudyTemplate({
+              saveSymbol: false,
+              saveInterval: false,
+            });
+            writeChartPrefs({
+              version: 2,
               symbol: chart.symbol(),
               resolution: chart.resolution(),
-              content: JSON.stringify(state),
-              timestamp: Math.floor(Date.now() / 1000),
+              studyTemplate,
+              updatedAt: Math.floor(Date.now() / 1000),
             });
-          });
-        };
-
-        const schedulePersistLayout = () => {
-          if (layoutSaveTimer !== null) {
-            window.clearTimeout(layoutSaveTimer);
+          } catch (error) {
+            console.error("[TradingView] Failed to persist chart prefs:", error);
           }
-          layoutSaveTimer = window.setTimeout(() => {
-            layoutSaveTimer = null;
-            persistLayout();
-          }, LAYOUT_SAVE_DEBOUNCE_MS);
         };
 
-        widget.subscribe("onAutoSaveNeeded", schedulePersistLayout);
+        const schedulePersistPrefs = () => {
+          if (prefsSaveTimer !== null) {
+            window.clearTimeout(prefsSaveTimer);
+          }
+          prefsSaveTimer = window.setTimeout(() => {
+            prefsSaveTimer = null;
+            persistPrefs();
+          }, PREFS_SAVE_DEBOUNCE_MS);
+        };
+
+        widget.subscribe("onAutoSaveNeeded", schedulePersistPrefs);
         // Capture the seeded default (or confirm the restore) once ready.
-        schedulePersistLayout();
+        schedulePersistPrefs();
 
         // ----------------------------------------------------------------
         // Helper: check if a named study is currently on the chart.
@@ -655,6 +614,10 @@ export default function TradingViewChart({
 
           clearShapes(chart, pivotShapeIds);
           pivotEnabled = false;
+
+          // Symbol/resolution changes are not always reported by
+          // `onAutoSaveNeeded`, so persist them explicitly (debounced).
+          schedulePersistPrefs();
         }
 
         chart.onSymbolChanged().subscribe(null, onChartContextChanged);
@@ -705,8 +668,8 @@ export default function TradingViewChart({
       if (visibleRangeRefreshTimer !== null) {
         window.clearTimeout(visibleRangeRefreshTimer);
       }
-      if (layoutSaveTimer !== null) {
-        window.clearTimeout(layoutSaveTimer);
+      if (prefsSaveTimer !== null) {
+        window.clearTimeout(prefsSaveTimer);
       }
 
       widgetRef.current?.remove();
