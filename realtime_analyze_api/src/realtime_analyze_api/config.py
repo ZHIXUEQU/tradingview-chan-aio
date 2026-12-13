@@ -85,6 +85,14 @@ class Settings:
     tail_bsp: int
     display_extra_tz: str
     log_level: str
+    # Discord 渠道（和 Telegram 发同样的内容）。放在最后并带默认值，不影响已有的构造方式。
+    discord_webhook_url: str = ""
+    discord_enabled: bool = False
+
+    @property
+    def notify_enabled(self) -> bool:
+        """至少开启了一个发送渠道；一个都没开 = 干跑（只写库和日志，不发送）。"""
+        return self.telegram_enabled or self.discord_enabled
 
 
 def load_settings(env: Mapping[str, str] | None = None) -> Settings:
@@ -115,6 +123,9 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         tail_bsp=_int(env, "SNAPSHOT_TAIL_BSP", 10, 3),
         display_extra_tz=_text(env, "DISPLAY_EXTRA_TZ", "Asia/Shanghai"),
         log_level=_text(env, "LOG_LEVEL", "INFO").upper(),
+        discord_webhook_url=_text(env, "DISCORD_WEBHOOK_URL"),
+        # 配置了 DISCORD_WEBHOOK_URL 就默认开启；想暂时关掉但保留地址，设 DISCORD_ENABLED=false
+        discord_enabled=bool(_text(env, "DISCORD_WEBHOOK_URL")) and _bool(env, "DISCORD_ENABLED", True),
     )
 
 
@@ -130,5 +141,9 @@ def validate_for_serve(settings: Settings) -> None:
             problems.append("TELEGRAM_ENABLED=true 但 TELEGRAM_BOT_TOKEN 为空")
         if not settings.telegram_chat_id:
             problems.append("TELEGRAM_ENABLED=true 但 TELEGRAM_CHAT_ID 为空")
+    if settings.discord_enabled:
+        url = settings.discord_webhook_url
+        if not (url.startswith("https://") and "/api/webhooks/" in url):
+            problems.append("DISCORD_WEBHOOK_URL 格式不对（应形如 https://discord.com/api/webhooks/<id>/<token>）")
     if problems:
         raise ConfigError("；".join(problems))

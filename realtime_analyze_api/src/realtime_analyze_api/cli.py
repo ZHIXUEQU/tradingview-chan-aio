@@ -142,9 +142,10 @@ def cmd_post_sample(args: argparse.Namespace) -> int:
     headers = {"Authorization": f"Bearer {secret}"}
 
     health = httpx.get(f"{base}/health", timeout=10).json()
-    print(f"服务：{health.get('server_id')}  db={health.get('db')}  telegram_enabled={health.get('telegram_enabled')}")
-    if health.get("telegram_enabled") and not args.allow_telegram:
-        print("拒绝执行：这台服务已开启 Telegram，合成数据会被真实发送。确需发送请加 --allow-telegram。")
+    print(f"服务：{health.get('server_id')}  db={health.get('db')}  telegram_enabled={health.get('telegram_enabled')}  "
+          f"discord_enabled={health.get('discord_enabled')}")
+    if (health.get("telegram_enabled") or health.get("discord_enabled")) and not args.allow_telegram:
+        print("拒绝执行：这台服务已开启 Telegram / Discord，合成数据会被真实发送。确需发送请加 --allow-telegram。")
         return 2
 
     for title, raw in story(args.symbol):

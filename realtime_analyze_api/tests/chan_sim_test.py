@@ -268,13 +268,14 @@ def main() -> int:
         sys.exit("ANALYZE_SHARED_SECRET 未设置或仍是占位值")
     headers = {"Authorization": f"Bearer {secret}"}
     health = httpx.get(f"{base}/health", timeout=10).json()
-    print(f"\n服务：{health.get('server_id')}  db={health.get('db')}  telegram_enabled={health.get('telegram_enabled')}")
-    if health.get("telegram_enabled"):
+    print(f"\n服务：{health.get('server_id')}  db={health.get('db')}  telegram_enabled={health.get('telegram_enabled')}  "
+          f"discord_enabled={health.get('discord_enabled')}")
+    if health.get("telegram_enabled") or health.get("discord_enabled"):
         expected = sum(1 for _t, n in (timeline or []) if n.status == "would_send")
         if not args.allow_telegram:
-            print(f"拒绝执行：服务已开启 Telegram，预计会发送约 {expected} 条真实消息。确认要发请加 --allow-telegram。")
+            print(f"拒绝执行：服务已开启 Telegram / Discord，预计会发送约 {expected} 条真实消息。确认要发请加 --allow-telegram。")
             return 2
-        if not args.yes and input(f"将向 Telegram 发送约 {expected} 条消息，继续？[y/N] ").strip().lower() != "y":
+        if not args.yes and input(f"将向 Telegram / Discord 发送约 {expected} 条消息，继续？[y/N] ").strip().lower() != "y":
             print("已取消。")
             return 1
 

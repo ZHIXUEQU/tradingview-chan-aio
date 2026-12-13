@@ -8,6 +8,13 @@
   - 失败重试（指数退避，最多 MAX_ATTEMPTS 次）；超过 TOO_OLD_MINUTES 的积压消息直接标记 skipped，
     避免长时间故障恢复后一次性补发一堆过时消息。
   - 每条之间间隔 ~1.1 秒，遵守 Telegram 的发送频率限制。
+
+Discord（Webhook）渠道：内容和 Telegram 完全一样。
+  - 配置了 DISCORD_WEBHOOK_URL 即开启（DISCORD_ENABLED=false 可暂时关闭）。
+  - Telegram 和 Discord 同时开启时并发发送，互不影响；Discord 只在这条消息第一次处理时发，
+    Telegram 因失败重试时不会重复发 Discord；Discord 自己在这一次里最多尝试 3 次（尊重 429 的等待时间）。
+  - 只开 Discord 时，Discord 就是唯一渠道，按行状态正常重试。
+  - Webhook 不支持“回复”，所以确认 / 撤销消息的正文里已经写明“此前已预警”。
 """
 
 from __future__ import annotations
@@ -15,7 +22,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Any
+from typing import Any, NamedTuple
 
 import httpx
 from psycopg.rows import dict_row
@@ -68,10 +75,68 @@ async def telegram_send(
     return False, None, f"HTTP {response.status_code}: {description}", retry_after
 
 
+# ---------------------------------------------------------------------------
+# Discord（Webhook）
+# ---------------------------------------------------------------------------
+DISCORD_TRIES = 3
+DISCORD_RETRY_BASE_S = 1.0
+DISCORD_MAX_WAIT_S = 10.0
+
+
+class DiscordResult(NamedTuple):
+    ok: bool
+    error: str | None
+    retry_after: float
+    retryable: bool
+
+
+def discord_escape(text: str) -> str:
+    """Discord 会把 * _ ~ ` | 当成 Markdown 语法；加反斜杠让它们按原样显示。"""
+    for ch in ("\\", "*", "_", "~", "`", "|"):
+        text = text.replace(ch, "\\" + ch)
+    return text
+
+
+async def discord_send(http: httpx.AsyncClient, url: str, text: str) -> DiscordResult:
+    """向 Webhook 发一条消息。错误信息里不会出现 Webhook 地址（它等同于密码）。"""
+    payload = {
+        "content": discord_escape(text)[:2000],  # Discord 单条上限 2000 字符
+        "allowed_mentions": {"parse": []},  # 不触发任何 @提及
+    }
+    try:
+        response = await http.post(url, json=payload)
+    except httpx.HTTPError as error:
+        return DiscordResult(False, f"{type(error).__name__}: {error}".replace(url, "***"), 0.0, True)
+    if response.status_code in (200, 204):
+        return DiscordResult(True, None, 0.0, False)
+    retry_after = 0.0
+    if response.status_code == 429:
+        try:
+            retry_after = float(response.json().get("retry_after") or response.headers.get("Retry-After") or 1)
+        except (ValueError, TypeError):
+            retry_after = 1.0
+    detail = response.text[:200].replace(url, "***")
+    # 429 和 5xx 值得重试；其它 4xx（地址失效、请求格式错）重试也没用
+    retryable = response.status_code == 429 or response.status_code >= 500
+    return DiscordResult(False, f"HTTP {response.status_code}: {detail}", retry_after, retryable)
+
+
+async def discord_send_with_retry(http: httpx.AsyncClient, url: str, text: str) -> DiscordResult:
+    result = DiscordResult(False, "未发送", 0.0, False)
+    for attempt in range(1, DISCORD_TRIES + 1):
+        result = await discord_send(http, url, text)
+        if result.ok or not result.retryable or attempt == DISCORD_TRIES:
+            return result
+        await asyncio.sleep(min(DISCORD_MAX_WAIT_S, result.retry_after or DISCORD_RETRY_BASE_S * attempt))
+    return result
+
+
 async def send_one(
     pool: AsyncConnectionPool, http: httpx.AsyncClient, settings: Settings, backoff: dict[int, float]
 ) -> bool:
     """发送一条待发消息。返回是否处理了一条（False = 当前没有待发的）。"""
+    if not settings.notify_enabled:
+        return False
     now_m = time.monotonic()
     for key in [k for k, until in backoff.items() if until <= now_m]:
         del backoff[key]
@@ -90,9 +155,36 @@ async def send_one(
                     log.warning("消息积压超过 %s 分钟，跳过 id=%s", TOO_OLD_MINUTES, row["id"])
                     return True
 
-                ok, message_id, error, retry_after = await telegram_send(
-                    http, settings.telegram_bot_token, settings.telegram_chat_id, row["text"], row["reply_to"]
-                )
+                send_telegram = settings.telegram_enabled
+                # Discord 只在第一次处理这条消息时发（Telegram 重试时不再重发，避免重复）；
+                # 没开 Telegram 时 Discord 是唯一渠道，按行状态正常重试。
+                send_discord = settings.discord_enabled and (row["attempts"] == 0 or not send_telegram)
+
+                async def _telegram():
+                    return await telegram_send(
+                        http, settings.telegram_bot_token, settings.telegram_chat_id, row["text"], row["reply_to"]
+                    )
+
+                tg_result = dc_result = None
+                if send_telegram and send_discord:
+                    tg_result, dc_result = await asyncio.gather(
+                        _telegram(), discord_send_with_retry(http, settings.discord_webhook_url, row["text"])
+                    )
+                elif send_telegram:
+                    tg_result = await _telegram()
+                else:
+                    dc_result = await discord_send_with_retry(http, settings.discord_webhook_url, row["text"])
+
+                if dc_result is not None:
+                    if dc_result.ok:
+                        log.info("Discord 已发送 id=%s ntype=%s", row["id"], row["ntype"])
+                    else:
+                        log.warning("Discord 发送失败 id=%s ntype=%s：%s", row["id"], row["ntype"], dc_result.error)
+
+                if tg_result is not None:  # 行状态跟随 Telegram（和以前完全一样）
+                    ok, message_id, error, retry_after = tg_result
+                else:  # 只开了 Discord：行状态跟随 Discord
+                    ok, message_id, error, retry_after = dc_result.ok, None, dc_result.error, dc_result.retry_after
                 if ok:
                     await cur.execute(
                         "UPDATE ra_notification SET status='sent', telegram_message_id=%s, sent_at=now(), "
@@ -119,10 +211,11 @@ async def _sleep(stop: asyncio.Event, seconds: float) -> None:
 
 
 async def notifier_loop(pool: AsyncConnectionPool, settings: Settings, stop: asyncio.Event) -> None:
-    if not settings.telegram_enabled:
-        log.info("TELEGRAM_ENABLED=false：干跑模式，消息只写库和日志，不会发送")
+    if not settings.notify_enabled:
+        log.info("Telegram 和 Discord 都未开启：干跑模式，消息只写库和日志，不会发送")
         return
-    log.info("Telegram 发送器已启动")
+    channels = [name for name, on in (("Telegram", settings.telegram_enabled), ("Discord", settings.discord_enabled)) if on]
+    log.info("发送器已启动，渠道：%s", " + ".join(channels))
     backoff: dict[int, float] = {}
     async with httpx.AsyncClient(timeout=15.0) as http:
         while not stop.is_set():

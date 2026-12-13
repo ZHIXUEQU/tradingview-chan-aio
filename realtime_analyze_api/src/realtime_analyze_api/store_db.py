@@ -212,7 +212,7 @@ async def _apply_plan(cur, settings: Settings, cfg: RuleConfig, plan: Plan, symb
     for ev in plan.new_events:
         event_id = inserted.get((ev.kind, ev.key))
         if event_id is not None and ev.notify is not None:  # 没插进去 = 另一台抢先了，不重复通知
-            notes.append(_notification_row(event_id, ev.notify, settings.telegram_enabled))
+            notes.append(_notification_row(event_id, ev.notify, settings.notify_enabled))
 
     updated: set[int] = set()
     updates = [u for u in plan.updates if u.id is not None]
@@ -228,7 +228,7 @@ async def _apply_plan(cur, settings: Settings, cfg: RuleConfig, plan: Plan, symb
         updated = {r["id"] for r in await cur.fetchall()}  # 条件更新成功的才算
     for u in updates:
         if u.id in updated and u.notify is not None:
-            notes.append(_notification_row(u.id, u.notify, settings.telegram_enabled))
+            notes.append(_notification_row(u.id, u.notify, settings.notify_enabled))
 
     created = []
     if notes:

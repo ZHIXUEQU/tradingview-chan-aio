@@ -35,8 +35,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ]
         app.state.pool = pool
         log.info(
-            "启动完成 server_id=%s telegram_enabled=%s levels=%s",
-            settings.server_id, settings.telegram_enabled, ",".join(settings.levels),
+            "启动完成 server_id=%s telegram_enabled=%s discord_enabled=%s levels=%s",
+            settings.server_id, settings.telegram_enabled, settings.discord_enabled, ",".join(settings.levels),
         )
         try:
             yield
@@ -71,6 +71,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "db": db,
             "server_id": settings.server_id,
             "telegram_enabled": settings.telegram_enabled,
+            "discord_enabled": settings.discord_enabled,
             "levels": list(settings.levels),
             "uptime_s": int(time.time() - app.state.started),
             "last_ingest": app.state.last_ingest,
