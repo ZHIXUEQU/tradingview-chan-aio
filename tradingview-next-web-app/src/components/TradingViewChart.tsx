@@ -35,6 +35,15 @@ import {
   type ChartApi,
   type ShapeId,
 } from "@/lib/chan-shapes";
+import {
+  LAST_LAYOUT_ID,
+  LAST_LAYOUT_NAME,
+  parseLayoutState,
+  readStoredLayout,
+  removeStoredLayout,
+  writeStoredLayout,
+  type StoredChartLayout,
+} from "@/lib/chart-layout-storage";
 
 declare global {
   interface Window {
@@ -68,6 +77,10 @@ declare global {
           ) => string | Promise<string>;
         };
 
+        save: (callback: (state: object) => void) => void;
+        subscribe: (event: string, callback: () => void) => void;
+        unsubscribe?: (event: string, callback: () => void) => void;
+
         remove: () => void;
       };
     };
@@ -84,6 +97,9 @@ const CHART_CONTAINER_ID = "tv_chart_container";
 
 /** How often (ms) to poll getAllStudies() to detect indicator add/remove. */
 const STUDY_POLL_MS = 800;
+
+/** Debounce window for persisting the chart layout after a user change. */
+const LAYOUT_SAVE_DEBOUNCE_MS = 800;
 
 function formatUtcForChanShapes(timestampMs: number): string {
   const parts = new Intl.DateTimeFormat("en-CA", {
@@ -146,6 +162,64 @@ function loadChartingLibrary(): Promise<void> {
   });
 }
 
+/**
+ * High-level save/load adapter backed by a single localStorage record.
+ * The library calls these when the user uses the header save/load UI.
+ * Automatic persistence uses `widget.save()` directly so it never prompts.
+ */
+function createLocalStorageSaveAdapter() {
+  const empty = async () => undefined;
+
+  return {
+    getAllCharts: async () => {
+      const layout = readStoredLayout();
+      return layout ? [toChartMeta(layout)] : [];
+    },
+    removeChart: async () => {
+      removeStoredLayout();
+    },
+    saveChart: async (chartData: {
+      name: string;
+      symbol: string;
+      resolution: string;
+      content: string;
+    }) => {
+      writeStoredLayout({
+        id: LAST_LAYOUT_ID,
+        name: chartData.name || LAST_LAYOUT_NAME,
+        symbol: chartData.symbol,
+        resolution: chartData.resolution,
+        content: chartData.content,
+        timestamp: Math.floor(Date.now() / 1000),
+      });
+      return LAST_LAYOUT_ID;
+    },
+    getChartContent: async () => readStoredLayout()?.content ?? "",
+    getAllStudyTemplates: async () => [],
+    removeStudyTemplate: empty,
+    saveStudyTemplate: empty,
+    getStudyTemplateContent: async () => "",
+    getDrawingTemplates: async () => [],
+    loadDrawingTemplate: async () => "",
+    removeDrawingTemplate: empty,
+    saveDrawingTemplate: empty,
+    getChartTemplateContent: async () => ({}),
+    getAllChartTemplates: async () => [],
+    saveChartTemplate: empty,
+    removeChartTemplate: empty,
+  };
+}
+
+function toChartMeta(layout: StoredChartLayout) {
+  return {
+    id: layout.id,
+    name: layout.name,
+    symbol: layout.symbol,
+    resolution: layout.resolution,
+    timestamp: layout.timestamp,
+  };
+}
+
 export default function TradingViewChart({
   symbol,
   interval,
@@ -156,6 +230,7 @@ export default function TradingViewChart({
     let disposed = false;
     let pollTimer: number | null = null;
     let visibleRangeRefreshTimer: number | null = null;
+    let layoutSaveTimer: number | null = null;
 
     // Per-overlay state: shape IDs and whether the study is currently active.
     const chanShapeIds: ShapeId[] = [];
@@ -178,14 +253,25 @@ export default function TradingViewChart({
       widgetRef.current?.remove();
       widgetRef.current = null;
 
+      const storedLayout = readStoredLayout();
+      const savedState = storedLayout
+        ? parseLayoutState(storedLayout.content)
+        : null;
+
       const widget = new window.TradingView.widget({
         container: CHART_CONTAINER_ID,
         library_path: "/charting_library/",
 
         datafeed: createTvDatafeed(),
 
-        symbol: symbol.trim().toUpperCase() || "QQQ",
-        interval,
+        // A restored layout already carries its own symbol and resolution.
+        // Passing symbol here would override that saved symbol.
+        ...(savedState
+          ? { saved_data: savedState }
+          : {
+              symbol: symbol.trim().toUpperCase() || "QQQ",
+              interval,
+            }),
 
         timezone: NY_TZ,
         locale: "en",
@@ -193,6 +279,12 @@ export default function TradingViewChart({
         autosize: true,
         fullscreen: false,
         theme: "dark",
+
+        // Header save/load talks to this adapter; it writes one localStorage record.
+        client_id: "tradingview-chan",
+        user_id: "local",
+        auto_save_delay: 1,
+        save_load_adapter: createLocalStorageSaveAdapter(),
 
         custom_indicators_getter: (PineJS: unknown) => {
           return Promise.resolve([
@@ -214,7 +306,6 @@ export default function TradingViewChart({
         disabled_features: [
           "use_localstorage_for_settings",
           "pre_post_market_sessions",
-          "header_saveload",
           "study_templates",
           "timeframes_toolbar",
           "create_volume_indicator_by_default",
@@ -248,16 +339,53 @@ export default function TradingViewChart({
 
         const chart = widget.activeChart();
 
-        // Add the default Ladder + MA study automatically.
-        try {
-          chart.createStudy("Realtime Ladder + MA", true, false);
-          console.info("[TradingView] Realtime Ladder + MA study added.");
-        } catch (error) {
-          console.error(
-            "[TradingView] Failed to add Realtime Ladder + MA study:",
-            error,
-          );
+        // First visit has no saved layout, so seed the default study.
+        // A restored layout already contains whatever the user last chose.
+        if (!savedState) {
+          try {
+            chart.createStudy("Realtime Ladder + MA", true, false);
+            console.info("[TradingView] Realtime Ladder + MA study added.");
+          } catch (error) {
+            console.error(
+              "[TradingView] Failed to add Realtime Ladder + MA study:",
+              error,
+            );
+          }
+        } else {
+          console.info("[TradingView] restored last layout", {
+            symbol: storedLayout?.symbol,
+            resolution: storedLayout?.resolution,
+          });
         }
+
+        const persistLayout = () => {
+          if (disposed) return;
+          widget.save((state) => {
+            if (disposed) return;
+            writeStoredLayout({
+              id: LAST_LAYOUT_ID,
+              name: LAST_LAYOUT_NAME,
+              symbol: chart.symbol(),
+              resolution: chart.resolution(),
+              content: JSON.stringify(state),
+              timestamp: Math.floor(Date.now() / 1000),
+            });
+          });
+        };
+
+        const schedulePersistLayout = () => {
+          if (layoutSaveTimer !== null) {
+            window.clearTimeout(layoutSaveTimer);
+          }
+          layoutSaveTimer = window.setTimeout(() => {
+            layoutSaveTimer = null;
+            persistLayout();
+          }, LAYOUT_SAVE_DEBOUNCE_MS);
+        };
+
+        widget.subscribe("onAutoSaveNeeded", schedulePersistLayout);
+        // Capture the seeded default (or confirm the restore) once ready.
+        schedulePersistLayout();
 
         // ----------------------------------------------------------------
         // Helper: check if a named study is currently on the chart.
@@ -576,6 +704,9 @@ export default function TradingViewChart({
       }
       if (visibleRangeRefreshTimer !== null) {
         window.clearTimeout(visibleRangeRefreshTimer);
+      }
+      if (layoutSaveTimer !== null) {
+        window.clearTimeout(layoutSaveTimer);
       }
 
       widgetRef.current?.remove();
