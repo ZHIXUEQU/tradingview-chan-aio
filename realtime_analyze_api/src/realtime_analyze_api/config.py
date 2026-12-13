@@ -89,7 +89,7 @@ class Settings:
 
 def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     env = os.environ if env is None else env
-    levels = tuple(part.strip() for part in _text(env, "LEVELS", "3m").split(",") if part.strip())
+    levels = tuple(part.strip().lower() for part in _text(env, "LEVELS", "3m").split(",") if part.strip())
     pool_min = _int(env, "DB_POOL_MIN", 1, 1)
     pool_max = max(_int(env, "DB_POOL_MAX", 3, 1), pool_min)
     return Settings(

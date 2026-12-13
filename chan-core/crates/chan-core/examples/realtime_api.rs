@@ -1226,6 +1226,84 @@ fn make_result(state: &SymbolState, resolution: &str) -> RealtimeResult {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 可选功能：把每次生成的结果异步推给 realtime_analyze_api（笔 / 买卖点通知服务）
+//
+// - 只有同时配置了 REALTIME_ANALYZER_URL 和 REALTIME_ANALYZER_SECRET 才启用，否则完全不生效。
+// - 推送的就是发给浏览器的同一份 JSON（broadcast 里已经序列化好了），这里不做任何额外计算。
+// - actor 线程里只做一次非阻塞的 channel send；真正的 HTTP 请求在主 runtime 的后台任务里完成，
+//   所以对方变慢、挂掉都不会影响计算和浏览器推送。
+// - 后台任务如果积压，同一个股票只保留最新一份（快照是“状态”，旧的不再有意义）。
+// - 推送失败只打一行日志，不重试；下一根 K 线会再推一份完整的最新状态。
+// ---------------------------------------------------------------------------
+
+// >>> analyzer-push-begin (单元测试通过 include! 抽取这一段，保持标记不变)
+
+struct AnalyzerPush {
+    symbol: String,
+    payload: String,
+}
+
+static ANALYZER_TX: std::sync::OnceLock<mpsc::UnboundedSender<AnalyzerPush>> = std::sync::OnceLock::new();
+
+/// 未启用时只是一次 `OnceLock::get`，几乎没有开销。
+fn push_to_analyzer(symbol: &str, payload: &str) {
+    if let Some(tx) = ANALYZER_TX.get() {
+        let _ = tx.send(AnalyzerPush {
+            symbol: symbol.to_string(),
+            payload: payload.to_string(),
+        });
+    }
+}
+
+async fn analyzer_push_worker(
+    url: String,
+    secret: String,
+    mut rx: mpsc::UnboundedReceiver<AnalyzerPush>,
+) {
+    let http = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+    {
+        Ok(http) => http,
+        Err(error) => {
+            eprintln!("[analyzer] failed to build HTTP client, push disabled: {error}");
+            return;
+        }
+    };
+    while let Some(first) = rx.recv().await {
+        // 把已经排队的取出来，同一个股票只留最新一份
+        let mut latest: BTreeMap<String, String> = BTreeMap::new();
+        latest.insert(first.symbol, first.payload);
+        while let Ok(more) = rx.try_recv() {
+            latest.insert(more.symbol, more.payload);
+        }
+        for (symbol, payload) in latest {
+            let size_kb = payload.len() / 1024;
+            let result = http
+                .post(&url)
+                .bearer_auth(&secret)
+                .header("Content-Type", "application/json")
+                .body(payload)
+                .send()
+                .await;
+            match result {
+                Ok(response) if response.status().is_success() => {
+                    debug_log!("[analyzer] pushed symbol={symbol} {size_kb}KB -> {}", response.status());
+                }
+                Ok(response) => {
+                    eprintln!("[analyzer] push rejected symbol={symbol}: HTTP {}", response.status());
+                }
+                Err(error) => {
+                    eprintln!("[analyzer] push failed symbol={symbol}: {error}");
+                }
+            }
+        }
+    }
+}
+
+// <<< analyzer-push-end
+
 fn broadcast(state: &mut SymbolState) {
     let payload = match serde_json::to_string(&make_result(state, "3m")) {
         Ok(payload) => payload,
@@ -1244,6 +1322,8 @@ fn broadcast(state: &mut SymbolState) {
     for id in stale {
         state.subscribers.remove(&id);
     }
+
+    push_to_analyzer(&state.symbol, &payload);
 
     println!(
         "[realtime] pushed symbol={} version={} bars={}",
@@ -1912,6 +1992,23 @@ async fn main() -> anyhow::Result<()> {
         max_ws_symbols,
         idle_unsubscribe_ms,
     });
+
+    // 可选：把结果推给 realtime_analyze_api（两个变量都配置了才启用）
+    {
+        let analyzer_url = env::var("REALTIME_ANALYZER_URL").unwrap_or_default().trim().to_string();
+        let analyzer_secret = env::var("REALTIME_ANALYZER_SECRET").unwrap_or_default().trim().to_string();
+        if !analyzer_url.is_empty() && !analyzer_secret.is_empty() {
+            let (tx, rx) = mpsc::unbounded_channel::<AnalyzerPush>();
+            if ANALYZER_TX.set(tx).is_ok() {
+                println!("[analyzer] push enabled -> {analyzer_url}");
+                tokio::spawn(analyzer_push_worker(analyzer_url, analyzer_secret, rx));
+            }
+        } else if !analyzer_url.is_empty() || !analyzer_secret.is_empty() {
+            eprintln!(
+                "[analyzer] REALTIME_ANALYZER_URL and REALTIME_ANALYZER_SECRET must both be set; push disabled"
+            );
+        }
+    }
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Cmd>();
     let (sub_tx, sub_rx) = mpsc::unbounded_channel::<SubCmd>();
