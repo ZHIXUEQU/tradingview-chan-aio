@@ -73,6 +73,23 @@ select kind, state, is_baseline, count(*) from ra_event group by 1,2,3 order by 
   replay --symbol QQQ --warn-pushes 3 --stale-minutes 30
 ```
 
+
+把脚本放到 /root/tools/realtime_analyze_api/,在其中一台服务器上运行(两台共用同一个库,只发一次就够了):
+
+# 1. 先只推演，不发请求、不连数据库，看会发什么（含每条消息全文）
+.venv/bin/python chan_sim_test.py --local
+
+# 2. 真的发送。Telegram 已开启，所以必须加 --allow-telegram，并会再问一次 [y/N]
+.venv/bin/python chan_sim_test.py --allow-telegram
+
+# 3. 测完删除 QQQTEST 的数据
+.venv/bin/python chan_sim_test.py --cleanup
+
+```bash
+.venv/bin/python -m realtime_analyze_api --env-file /etc/default/realtime-analyze.env \
+  replay --symbol QQQTEST --warn-pushes 3 --stale-minutes 30
+```
+
 ## 6. 打开 Telegram（干跑观察满意之后）
 
 在 `/etc/default/realtime-analyze.env` 里把 `TELEGRAM_ENABLED=true`（`TELEGRAM_BOT_TOKEN`、`TELEGRAM_CHAT_ID` 已填），
