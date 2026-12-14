@@ -231,10 +231,6 @@ def _update_source_level(
   if level in ("1h", "30m", "15m"):
     if not _is_crypto(code):
       df = _align_intraday_end_time(df, level)
-  elif level == "1d" and not _is_crypto(code):
-    # Store US daily bars at midnight, matching analyze_api's market-date key.
-    df["time"] = pd.to_datetime(df["time"]).dt.normalize()
-    df = df.drop_duplicates(subset=["time"], keep="last").reset_index(drop=True)
   else:
     df = df[["time", "open", "high", "low", "close", "volume"]].copy()
 

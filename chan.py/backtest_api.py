@@ -66,7 +66,6 @@ STRATEGY_REGISTRY: dict[str, StrategyRegistryItem] = {
     timeout_seconds=1800,
     output_dir="user_strategy_v6_bspzs/results",
     market_summary_file="market_trading_signal_digest_last_per_symbol_v6_bspzs.csv",
-    # market_summary_file="market_all_summary_v6_bspzs.csv",
   ),
   "v7_bi": StrategyRegistryItem(
     strategy_id="v7_bi",
@@ -88,16 +87,6 @@ STRATEGY_REGISTRY: dict[str, StrategyRegistryItem] = {
     output_dir="user_strategy_v8_byma/results",
     market_summary_file="market_all_summary_v8_byma.csv",
   ),
-  #  "v9_mr": StrategyRegistryItem(
-  #    strategy_id="v9_mr",
-  #    module="user_strategy_v9_mr.run_v9_mr",
-  #    description="V9 MACD and RSI 策略",
-  #    enabled=True,
-  #    allow_run_all=True,
-  #    timeout_seconds=1800,
-  #    output_dir="user_strategy_v9_mr/results",
-  #    market_summary_file="market_all_summary_v9_mr.csv",
-  #  ),
 }
 
 
@@ -456,6 +445,10 @@ def _run_post_backtest_tasks(
       run_notify_step,
     )
 
+    only_has_signal = (
+      False if req.notify_aggregate == "bystock" else req.notify_only_has_signal
+    )
+
     config = WorkflowConfig(
       base_url="http://127.0.0.1:8001",
       symbols=[],
@@ -466,37 +459,34 @@ def _run_post_backtest_tasks(
       cron_minute=30,
       notify_enabled=req.notify_enabled,
       notify_dry_run=req.notify_dry_run,
-      notify_only_has_signal=req.notify_only_has_signal,
+      notify_only_has_signal=only_has_signal,
       notify_only_whitelist_event_types=req.notify_only_whitelist_event_types,
       notify_include_empty_summary=req.notify_include_empty_summary,
       notify_deduplicate=req.notify_deduplicate,
       notify_resend_existing=req.notify_resend_existing,
       notify_limit=req.notify_limit,
       notify_digest_file=req.notify_digest_file,
+      notify_aggregate=req.notify_aggregate,
     )
     notify_strategies = list(requested_strategies)
 
     if req.notify_aggregate == "bystock":
-      try:
-        script = BASE_DIR / "scripts" / "aggregate_signals.py"
-        today = datetime.utcnow().strftime("%Y/%m/%d")
-        out_dir = BASE_DIR / "results" / "aggregated"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        cmd = [sys.executable, str(script), "--date", today, "--out", str(out_dir)]
-        logger.info("[BACKTEST-BG][AGGREGATE] running: %s", " ".join(cmd))
-        subprocess.run(cmd, check=True)
-        agg_file = (
-          out_dir
-          / f"market_aggregated_signal_digest_bystock_{today.replace('/', '-')}.csv"
-        )
-        if agg_file.exists():
-          config.notify_digest_file = str(agg_file)
-          notify_strategies = ["bystock"]
-          logger.info("[BACKTEST-BG][AGGREGATE] generated: %s", agg_file)
-        else:
-          logger.warning("[BACKTEST-BG][AGGREGATE] digest not found: %s", agg_file)
-      except Exception:
-        logger.exception("[BACKTEST-BG][AGGREGATE] aggregation failed")
+      script = BASE_DIR / "scripts" / "aggregate_signals.py"
+      today = datetime.utcnow().strftime("%Y/%m/%d")
+      out_dir = BASE_DIR / "results" / "aggregated"
+      out_dir.mkdir(parents=True, exist_ok=True)
+      cmd = [sys.executable, str(script), "--date", today, "--out", str(out_dir)]
+      logger.info("[BACKTEST-BG][AGGREGATE] running: %s", " ".join(cmd))
+      subprocess.run(cmd, check=True)
+      agg_file = (
+        out_dir
+        / f"market_aggregated_signal_digest_bystock_{today.replace('/', '-')}.csv"
+      )
+      if not agg_file.exists():
+        raise FileNotFoundError(f"aggregated digest not found: {agg_file}")
+      config.notify_digest_file = str(agg_file)
+      notify_strategies = ["bystock"]
+      logger.info("[BACKTEST-BG][AGGREGATE] generated: %s", agg_file)
 
     run_notify_step(config, notify_strategies)
     generate_queue_step(config)
@@ -662,3 +652,4 @@ def get_market_summary(
     )
   except Exception as e:
     raise HTTPException(status_code=500, detail=str(e))
+
