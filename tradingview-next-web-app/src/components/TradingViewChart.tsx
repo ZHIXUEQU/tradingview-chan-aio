@@ -11,6 +11,17 @@ import { createLadderMaIndicator } from "@/lib/indicators/ladder-ma";
 import { createMarIndicator } from "@/lib/indicators/mar";
 import { createMrmcIndicator } from "@/lib/indicators/mrmc";
 import {
+  createTd9Indicator,
+  getTd9Revision,
+  TD9_STUDY_NAME,
+} from "@/lib/indicators/td9-bsp";
+import {
+  clearTd9Shapes,
+  syncTd9Shapes,
+  type Td9ChartApi,
+  type Td9ShapeMap,
+} from "@/lib/indicators/td9-overlay";
+import {
   CHAN_THEORY_STUDY_NAME,
   createChanTheoryPlaceholder,
   createPivotSrPlaceholder,
@@ -230,6 +241,7 @@ export default function TradingViewChart({
             createMrmcIndicator(PineJS as never),
             createChanTheoryPlaceholder(PineJS as never),
             createPivotSrPlaceholder(PineJS as never),
+            createTd9Indicator(PineJS as never),
           ]);
         },
 
@@ -597,6 +609,58 @@ export default function TradingViewChart({
         }
 
         // ----------------------------------------------------------------
+        // TD9 (Magic Nine Turn) overlay: numbers drawn as text shapes from
+        // the bars collected by the TD9 study (realtime-aware).
+        // ----------------------------------------------------------------
+        const td9Shapes: Td9ShapeMap = new Map();
+        let td9Enabled = false;
+        let td9RefreshInProgress = false;
+        let td9DrawnRevision = -1;
+        let td9DrawnRange: { from: number; to: number } | null = null;
+
+        function resetTd9(): void {
+          clearTd9Shapes(chart as unknown as Td9ChartApi, td9Shapes);
+          td9Enabled = false;
+          td9DrawnRevision = -1;
+          td9DrawnRange = null;
+        }
+
+        async function refreshTd9Overlay(): Promise<void> {
+          if (td9RefreshInProgress) return;
+
+          if (!hasStudy(TD9_STUDY_NAME)) {
+            if (td9Enabled) resetTd9();
+            return;
+          }
+
+          const revision = getTd9Revision();
+          const range = chart.getVisibleRange?.() ?? null;
+          if (
+            td9Enabled &&
+            revision === td9DrawnRevision &&
+            isSameChartRange(range, td9DrawnRange)
+          ) {
+            return;
+          }
+
+          td9RefreshInProgress = true;
+          try {
+            td9Enabled = true;
+            await syncTd9Shapes(
+              chart as unknown as Td9ChartApi,
+              td9Shapes,
+              range,
+            );
+            td9DrawnRevision = revision;
+            td9DrawnRange = range;
+          } catch (err) {
+            console.error("[TD9] draw failed", err);
+          } finally {
+            td9RefreshInProgress = false;
+          }
+        }
+
+        // ----------------------------------------------------------------
         // On symbol or interval change: clear all overlay shapes and reset
         // state so the next poll re-evaluates from scratch.
         // ----------------------------------------------------------------
@@ -615,6 +679,8 @@ export default function TradingViewChart({
           clearShapes(chart, pivotShapeIds);
           pivotEnabled = false;
 
+          resetTd9();
+
           // Symbol/resolution changes are not always reported by
           // `onAutoSaveNeeded`, so persist them explicitly (debounced).
           schedulePersistPrefs();
@@ -630,6 +696,7 @@ export default function TradingViewChart({
           visibleRangeRefreshTimer = window.setTimeout(() => {
             visibleRangeRefreshTimer = null;
             void refreshChanOverlay();
+            void refreshTd9Overlay();
           }, 150);
         };
         chart.onVisibleRangeChanged().subscribe(null, onVisibleRangeChanged);
@@ -646,6 +713,7 @@ export default function TradingViewChart({
 
           void refreshChanOverlay();
           void refreshPivotOverlay(firstPoll);
+          void refreshTd9Overlay();
 
           firstPoll = false;
         }, STUDY_POLL_MS);
