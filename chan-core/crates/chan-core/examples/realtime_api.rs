@@ -1523,6 +1523,176 @@ fn is_realtime_resolution(resolution: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// 关注列表（固定订阅）：不依赖浏览器，启动后一直订阅并计算，信号照常推给 realtime_analyze_api
+//
+// 环境变量（都可选；不配 REALTIME_WATCHLIST 就完全不启用，行为和以前一样）：
+//   REALTIME_WATCHLIST=QQQ,SPY,SOXL,YINN   固定订阅的股票，逗号分隔
+//   REALTIME_REWARM_ET=09:13               每个交易日（周一到周五）美东这个时刻，把固定股票的状态
+//                                          丢掉并从数据库重新暖机；必须早于 09:30，默认 09:13
+//
+// 做法：给固定股票挂一个“永远在线”的占位订阅者。现有逻辑里 `subscribers` 非空就代表“有人在看”，
+// 所以它们自然不会被空闲释放（REALTIME_IDLE_MINUTES）、名额满时也不会被当成可以踢掉的对象，
+// 浏览器进来 / 离开也不会触发重新暖机或取消订阅——不需要改动任何已有的判断。
+// 只有 09:30–16:00 的数据进入 K 线：tick 在 on_tick 里按时段过滤，REST 补洞只取当天盘中。
+// ---------------------------------------------------------------------------
+
+// >>> watchlist-begin (单元测试通过 include! 抽取这一段，保持标记不变)
+
+const WATCHLIST_REWARM_DEFAULT_MINUTE: i64 = 9 * 60 + 13; // 美东 09:13
+const WATCHLIST_PIN_RETRY_MS: i64 = 30_000;
+const WATCHLIST_PIN_MAX_ATTEMPTS: u32 = 5;
+
+struct WatchlistSettings {
+    symbols: Vec<String>,
+    rewarm_minute: i64,
+}
+
+/// "qqq, SPY ,qqq,BRK.B,bad symbol" -> ["QQQ", "SPY", "BRK.B"]（大写、去空格、去重、丢弃非法项）
+fn parse_watchlist(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in raw.split(',') {
+        let symbol = part.trim().to_ascii_uppercase();
+        if symbol.is_empty() {
+            continue;
+        }
+        let valid = symbol.len() <= 16
+            && symbol
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+        if !valid {
+            eprintln!("[watchlist] ignore invalid symbol {symbol:?}");
+            continue;
+        }
+        if !out.contains(&symbol) {
+            out.push(symbol);
+        }
+    }
+    out
+}
+
+/// "09:13" -> 553（当天第几分钟）；格式不对返回 None。
+fn parse_rewarm_minute(raw: &str) -> Option<i64> {
+    let (hour, minute) = raw.trim().split_once(':')?;
+    let hour: i64 = hour.trim().parse().ok()?;
+    let minute: i64 = minute.trim().parse().ok()?;
+    if (0..24).contains(&hour) && (0..60).contains(&minute) {
+        Some(hour * 60 + minute)
+    } else {
+        None
+    }
+}
+
+fn load_watchlist_settings() -> WatchlistSettings {
+    let symbols = parse_watchlist(&env::var("REALTIME_WATCHLIST").unwrap_or_default());
+    let mut rewarm_minute = WATCHLIST_REWARM_DEFAULT_MINUTE;
+    if let Ok(raw) = env::var("REALTIME_REWARM_ET") {
+        if !raw.trim().is_empty() {
+            match parse_rewarm_minute(&raw) {
+                // 重新暖机必须发生在开盘之前，否则会打断盘中的实时数据
+                Some(minute) if minute < RTH_OPEN_MINUTE => rewarm_minute = minute,
+                _ => eprintln!("[watchlist] invalid REALTIME_REWARM_ET={raw:?} (need HH:MM before 09:30), using 09:13"),
+            }
+        }
+    }
+    WatchlistSettings { symbols, rewarm_minute }
+}
+
+fn et_date_of_ms(ms: i64) -> Option<NaiveDate> {
+    Some(DateTime::<Utc>::from_timestamp_millis(ms)?.with_timezone(&New_York).date_naive())
+}
+
+/// 现在是否该做“每日重新暖机”：周一到周五、美东时刻在 [rewarm_minute, 09:30) 之内、且今天还没做过。
+/// 到点则返回今天的美东日期，调用方据此记下“今天已做”。
+fn watchlist_rewarm_due(now_ms: i64, rewarm_minute: i64, done_for: Option<NaiveDate>) -> Option<NaiveDate> {
+    let et = DateTime::<Utc>::from_timestamp_millis(now_ms)?.with_timezone(&New_York);
+    if matches!(et.weekday(), Weekday::Sat | Weekday::Sun) {
+        return None;
+    }
+    let minute = i64::from(et.hour()) * 60 + i64::from(et.minute());
+    let today = et.date_naive();
+    if done_for == Some(today) || minute < rewarm_minute || minute >= RTH_OPEN_MINUTE {
+        return None;
+    }
+    Some(today)
+}
+
+// <<< watchlist-end
+
+/// 把一个 symbol 固定下来：没有状态就暖机、占用 WS 名额、挂占位订阅者、请求订阅 WS。
+/// Ok(true) = 已固定；Ok(false) = 名额不足（不再重试）；Err = 暖机失败（调用方可重试）。
+async fn pin_symbol(
+    config: &Config,
+    symbols: &mut HashMap<String, SymbolState>,
+    ws_slots: &mut WsSlots,
+    sub_tx: &mpsc::UnboundedSender<SubCmd>,
+    symbol: &str,
+    phantom_id: u64,
+) -> anyhow::Result<bool> {
+    let created = !symbols.contains_key(symbol);
+    if created {
+        let state = warm_up(config, symbol).await?;
+        symbols.insert(symbol.to_string(), state);
+    }
+    let decision = ws_slots.request(symbol, |held| {
+        symbols.get(held).map_or(false, |state| !state.subscribers.is_empty())
+    });
+    match decision {
+        SlotDecision::Held | SlotDecision::Granted => {}
+        SlotDecision::GrantedAfterEvicting(victim) => {
+            println!(
+                "[watchlist] ws slots full ({}), evict idle symbol={victim} for pinned symbol={symbol}",
+                config.max_ws_symbols
+            );
+            let _ = sub_tx.send(SubCmd::Remove(victim.clone()));
+            symbols.remove(&victim);
+        }
+        SlotDecision::Full => {
+            eprintln!(
+                "[watchlist] WARN: no free ws slot for symbol={symbol} (max {}), not pinned",
+                config.max_ws_symbols
+            );
+            if created {
+                symbols.remove(symbol);
+            }
+            return Ok(false);
+        }
+    }
+    if let Some(state) = symbols.get_mut(symbol) {
+        // 占位订阅者：接收端一直在，只是把收到的内容丢掉；这样 broadcast 不会把它当成断开的订阅者清掉。
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        state.subscribers.insert(phantom_id, tx);
+        state.idle_since_ms = None;
+    }
+    let _ = sub_tx.send(SubCmd::Add(symbol.to_string())); // 重复订阅同一个 symbol 是幂等的
+    Ok(true)
+}
+
+/// 每日开盘前重新暖机：丢掉旧状态，从数据库重新加载；WS 订阅不动，浏览器和占位订阅者原样转移到新状态上。
+/// 暖机失败就保留旧状态。每只之间留一点间隔，避免 REST 请求挤在一起。
+async fn rewarm_pinned(config: &Config, symbols: &mut HashMap<String, SymbolState>, pinned: &[String]) {
+    for symbol in pinned {
+        if !symbols.contains_key(symbol) {
+            continue;
+        }
+        match warm_up(config, symbol).await {
+            Ok(mut fresh) => {
+                if let Some(old) = symbols.remove(symbol) {
+                    fresh.subscribers = old.subscribers;
+                }
+                fresh.idle_since_ms = None;
+                symbols.insert(symbol.clone(), fresh);
+                println!("[watchlist] re-warmed symbol={symbol}");
+            }
+            Err(error) => {
+                eprintln!("[watchlist] re-warm failed symbol={symbol}: {error:#} (keeping the old state)");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 引擎 Actor（ChanEngine 含 Rc/RefCell，必须固定在单线程上）
 // ---------------------------------------------------------------------------
 
@@ -1536,6 +1706,35 @@ async fn actor_main(
     let mut ws_slots = WsSlots::new(config.max_ws_symbols);
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    // --- 关注列表（固定订阅）---
+    let watch = load_watchlist_settings();
+    let mut pin_queue: std::collections::VecDeque<(String, u32, i64)> =
+        watch.symbols.iter().map(|symbol| (symbol.clone(), 0u32, 0i64)).collect();
+    let mut pinned_symbols: Vec<String> = Vec::new();
+    let mut phantom_next: u64 = u64::MAX; // 占位订阅者的 id 从最大值往下取，不会和浏览器的 id 冲突
+    let mut rewarm_done_for: Option<NaiveDate> = None;
+    {
+        let now_ms = Utc::now().timestamp_millis();
+        // 启动时已经晚于重新暖机时刻：固定股票刚从数据库暖机，今天就不用再重复一次
+        if matches!(et_minute_of_day(now_ms), Some(minute) if minute >= watch.rewarm_minute) {
+            rewarm_done_for = et_date_of_ms(now_ms);
+        }
+        if watch.symbols.is_empty() {
+            println!("[watchlist] disabled (REALTIME_WATCHLIST not set)");
+        } else {
+            println!(
+                "[watchlist] symbols={:?} re-warm daily at {:02}:{:02} ET (ws slots max {})",
+                watch.symbols,
+                watch.rewarm_minute / 60,
+                watch.rewarm_minute % 60,
+                config.max_ws_symbols
+            );
+            if watch.symbols.len() >= config.max_ws_symbols {
+                eprintln!("[watchlist] WARN: the watchlist uses all ws slots; browsing other symbols will have no realtime");
+            }
+        }
+    }
 
     loop {
         tokio::select! {
@@ -1674,6 +1873,39 @@ async fn actor_main(
                     let _ = sub_tx.send(SubCmd::Remove(symbol.clone()));
                     ws_slots.remove(&symbol);
                     symbols.remove(&symbol);
+                }
+
+                // 关注列表：每秒最多处理一只（自然错开暖机时的 REST 请求）；失败最多重试几次
+                if let Some((symbol, attempts, not_before_ms)) = pin_queue.front().cloned() {
+                    if now_ms >= not_before_ms {
+                        pin_queue.pop_front();
+                        match pin_symbol(&config, &mut symbols, &mut ws_slots, &sub_tx, &symbol, phantom_next).await {
+                            Ok(true) => {
+                                phantom_next -= 1;
+                                pinned_symbols.push(symbol.clone());
+                                println!(
+                                    "[watchlist] pinned symbol={symbol} ({}/{} ws slots in use)",
+                                    ws_slots.order.len(),
+                                    config.max_ws_symbols
+                                );
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                eprintln!("[watchlist] pin failed symbol={symbol} attempt={}: {error:#}", attempts + 1);
+                                if attempts + 1 < WATCHLIST_PIN_MAX_ATTEMPTS {
+                                    pin_queue.push_back((symbol, attempts + 1, now_ms + WATCHLIST_PIN_RETRY_MS));
+                                }
+                            }
+                        }
+                    }
+                }
+                // 关注列表：每个交易日开盘前重新暖机一次
+                if !pinned_symbols.is_empty() {
+                    if let Some(today) = watchlist_rewarm_due(now_ms, watch.rewarm_minute, rewarm_done_for) {
+                        rewarm_done_for = Some(today);
+                        println!("[watchlist] daily re-warm start ({} symbols)", pinned_symbols.len());
+                        rewarm_pinned(&config, &mut symbols, &pinned_symbols).await;
+                    }
                 }
             }
             else => break,
@@ -2042,4 +2274,83 @@ async fn main() -> anyhow::Result<()> {
     println!("realtime Chan API (TwelveData) listening on {addr}");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod watchlist_tests {
+    use super::*;
+
+    fn et_ms(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> i64 {
+        et_wall_to_utc_ms(
+            NaiveDate::from_ymd_opt(year, month, day)
+                .unwrap()
+                .and_hms_opt(hour, minute, 0)
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn date(year: i32, month: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(year, month, day).unwrap()
+    }
+
+    #[test]
+    fn watchlist_is_normalized() {
+        assert_eq!(
+            parse_watchlist(" qqq, SPY ,qqq,,BRK.B,bad symbol,$$"),
+            vec!["QQQ".to_string(), "SPY".to_string(), "BRK.B".to_string()]
+        );
+        assert!(parse_watchlist("").is_empty());
+        assert!(parse_watchlist(" , ,").is_empty());
+    }
+
+    #[test]
+    fn rewarm_minute_parsing() {
+        assert_eq!(parse_rewarm_minute("09:13"), Some(9 * 60 + 13));
+        assert_eq!(parse_rewarm_minute(" 9:05 "), Some(9 * 60 + 5));
+        assert_eq!(parse_rewarm_minute("24:00"), None);
+        assert_eq!(parse_rewarm_minute("09:60"), None);
+        assert_eq!(parse_rewarm_minute("abc"), None);
+        assert_eq!(parse_rewarm_minute("0913"), None);
+    }
+
+    #[test]
+    fn rewarm_runs_once_per_weekday_before_the_open() {
+        let rewarm = WATCHLIST_REWARM_DEFAULT_MINUTE;
+        // 2026-12-16 是周三
+        let wed = date(2026, 12, 16);
+        assert_eq!(watchlist_rewarm_due(et_ms(2026, 12, 16, 9, 12), rewarm, None), None); // 还没到点
+        assert_eq!(watchlist_rewarm_due(et_ms(2026, 12, 16, 9, 13), rewarm, None), Some(wed));
+        assert_eq!(watchlist_rewarm_due(et_ms(2026, 12, 16, 9, 29), rewarm, None), Some(wed));
+        assert_eq!(watchlist_rewarm_due(et_ms(2026, 12, 16, 9, 30), rewarm, None), None); // 开盘后不再做
+        assert_eq!(watchlist_rewarm_due(et_ms(2026, 12, 16, 11, 0), rewarm, None), None);
+        assert_eq!(watchlist_rewarm_due(et_ms(2026, 12, 16, 9, 20), rewarm, Some(wed)), None); // 今天已做过
+        // 第二天（周四）又可以做
+        assert_eq!(
+            watchlist_rewarm_due(et_ms(2026, 12, 17, 9, 13), rewarm, Some(wed)),
+            Some(date(2026, 12, 17))
+        );
+    }
+
+    #[test]
+    fn rewarm_skips_weekends() {
+        let rewarm = WATCHLIST_REWARM_DEFAULT_MINUTE;
+        assert_eq!(watchlist_rewarm_due(et_ms(2026, 12, 19, 9, 20), rewarm, None), None); // 周六
+        assert_eq!(watchlist_rewarm_due(et_ms(2026, 12, 20, 9, 20), rewarm, None), None); // 周日
+    }
+
+    #[test]
+    fn rewarm_uses_wall_clock_across_dst() {
+        let rewarm = WATCHLIST_REWARM_DEFAULT_MINUTE;
+        // 2027-03-14 美国夏令时开始；周一 3/15 的 09:13（美东墙钟）仍然应该触发
+        assert_eq!(
+            watchlist_rewarm_due(et_ms(2027, 3, 15, 9, 13), rewarm, None),
+            Some(date(2027, 3, 15))
+        );
+        // 冬令时的 14:13 UTC 和夏令时的 13:13 UTC 都对应美东 09:13
+        assert_eq!(
+            watchlist_rewarm_due(et_ms(2026, 12, 16, 9, 13), rewarm, None),
+            Some(date(2026, 12, 16))
+        );
+    }
 }
