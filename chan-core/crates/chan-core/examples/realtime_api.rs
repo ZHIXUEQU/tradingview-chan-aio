@@ -1,4 +1,4 @@
-//! 近似实时缠论 WebSocket 服务（TwelveData tick 驱动）。
+//! 近似实时缠论 WebSocket 服务（TwelveData tick 或 TradingView 3m bar 驱动）。
 //!
 //! 数据流：
 //!   TwelveData WS `/quotes/price`（tick price）
@@ -11,7 +11,7 @@
 //!   ② TwelveData REST 1min -> 本地重采样 3m：
 //!        - 暖机时补当天已走完的 bar，并用当前未收盘窗口已有的 1m 初始化 `FormingWindow`；
 //!        - WS 重连 / 运行中发现缺口时再补（`SymbolState::apply_backfill`）；
-//!   ③ TwelveData WS tick -> 本地聚合 3m（近似实时）。
+//!   ③ TwelveData WS tick -> 本地聚合 3m，或可选 TradingView WS 直接提供 3m bar。
 //!
 //! 引擎只能追加（push_bar），所以 bar 推入前必须保证前面没有缺口：
 //! 发现缺口时，已收盘的窗口先放进 `held`，REST 补洞完成后再按序释放。
@@ -84,10 +84,12 @@ const BACKFILL_RETRY_MS: i64 = 20_000;
 const TWELVEDATA_WS: &str = "wss://ws.twelvedata.com/v1/quotes/price";
 /// TwelveData REST 基地址。
 const TWELVEDATA_REST: &str = "https://api.twelvedata.com";
+/// Self-hosted TradingView bridge WebSocket endpoint.
+const TV_WS_DEFAULT: &str = "wss://tvws.kq2022.eu.org/tv/ws";
 
 static NEXT_SUBSCRIBER_ID: AtomicU64 = AtomicU64::new(1);
 
-/// 详细调试日志开关（逐 tick、TwelveData 原始消息、心跳等）。
+    /// 详细调试日志开关（逐 tick/bar、原始行情消息、心跳等）。
 /// 默认关闭；启动时设置环境变量 `REALTIME_DEBUG=1`（或 true / yes / on）打开。
 static DEBUG_LOG: AtomicBool = AtomicBool::new(false);
 
@@ -218,6 +220,7 @@ struct FormingWindow {
     high: f64,
     low: f64,
     close: f64,
+    volume: f64,
 }
 
 impl FormingWindow {
@@ -228,6 +231,7 @@ impl FormingWindow {
             high: price,
             low: price,
             close: price,
+            volume: 0.0,
         }
     }
 
@@ -252,6 +256,8 @@ enum Cmd {
         price: f64,
         ts_ms: i64,
     },
+    /// Complete 3m bar update from the TradingView bridge.
+    TvBar { symbol: String, bar: Bar },
     /// TwelveData WS（重）连成功：断线期间可能丢 tick，需要用 REST 重新对账。
     Resync,
 }
@@ -332,6 +338,9 @@ fn idle_expired(idle_since_ms: Option<i64>, subscribers: usize, now_ms: i64, idl
 struct Config {
     analyze_url: String,
     twelvedata_key: String,
+    use_tv_ws: bool,
+    tv_ws_url: String,
+    tv_ws_token: String,
     http: reqwest::Client,
     gapfill: bool,
     database_url: String,
@@ -454,7 +463,28 @@ impl SymbolState {
         self.commit(closed)
     }
 
-    /// 若当前窗口已经超过宽限期仍未收到下一窗口的 tick，则按最后价格收盘。
+    fn on_tv_bar(&mut self, bar: Bar) -> bool {
+        if ![bar.open, bar.high, bar.low, bar.close, bar.volume].iter().all(|v| v.is_finite())
+            || [bar.open, bar.high, bar.low, bar.close].iter().any(|v| *v <= 0.0)
+            || !in_rth(bar.time_ms)
+        { return false; }
+        let start_ms = bar.time_ms - bar.time_ms.rem_euclid(BAR_MS);
+        if matches!(self.last_bar_time, Some(last) if start_ms <= last) { return false; }
+        let next = FormingWindow { start_ms, open: bar.open, high: bar.high, low: bar.low, close: bar.close, volume: bar.volume };
+        match self.window {
+            None => { self.window = Some(next); false }
+            Some(current) if start_ms < current.start_ms => false,
+            Some(current) if current.start_ms == start_ms => { self.window = Some(next); false }
+            Some(current) => {
+                let changed = self.commit(current);
+                self.window = Some(next);
+                changed
+            }
+        }
+    }
+
+    /// If the current window is older than the close grace period, commit it
+    /// using its last observed price.
     fn flush_stale(&mut self, now_ms: i64) -> bool {
         let Some(window) = self.window else {
             return false;
@@ -542,6 +572,7 @@ impl SymbolState {
                     high: agg.high,
                     low: agg.low,
                     close: agg.close,
+                    volume: agg.volume,
                 });
             }
             Some(window) if window.start_ms == agg.start_ms => {
@@ -633,6 +664,7 @@ impl SymbolState {
             }
         }
     }
+
 }
 
 // ---------------------------------------------------------------------------
@@ -797,7 +829,7 @@ fn window_to_bar(window: FormingWindow) -> Bar {
         high: window.high,
         low: window.low,
         close: window.close,
-        volume: 0.0, // tick 只有价格，没有成交量
+        volume: window.volume,
     }
 }
 
@@ -1628,6 +1660,19 @@ async fn pin_symbol(
     symbol: &str,
     phantom_id: u64,
 ) -> anyhow::Result<bool> {
+    if config.use_tv_ws {
+        let created = !symbols.contains_key(symbol);
+        if created { symbols.insert(symbol.to_string(), warm_up(config, symbol).await?); }
+        if let Some(state) = symbols.get_mut(symbol) {
+            // Keep the pinned subscriber alive while discarding its broadcasts.
+            let (sink, mut receiver) = mpsc::unbounded_channel::<String>();
+            tokio::spawn(async move { while receiver.recv().await.is_some() {} });
+            state.subscribers.insert(phantom_id, sink);
+            state.idle_since_ms = None;
+        }
+        let _ = sub_tx.send(SubCmd::Add(symbol.to_string()));
+        return Ok(true);
+    }
     let created = !symbols.contains_key(symbol);
     if created {
         let state = warm_up(config, symbol).await?;
@@ -1723,14 +1768,8 @@ async fn actor_main(
         if watch.symbols.is_empty() {
             println!("[watchlist] disabled (REALTIME_WATCHLIST not set)");
         } else {
-            println!(
-                "[watchlist] symbols={:?} re-warm daily at {:02}:{:02} ET (ws slots max {})",
-                watch.symbols,
-                watch.rewarm_minute / 60,
-                watch.rewarm_minute % 60,
-                config.max_ws_symbols
-            );
-            if watch.symbols.len() >= config.max_ws_symbols {
+            println!("[watchlist] symbols={:?} re-warm daily at {:02}:{:02} ET", watch.symbols, watch.rewarm_minute / 60, watch.rewarm_minute % 60);
+            if !config.use_tv_ws && watch.symbols.len() >= config.max_ws_symbols {
                 eprintln!("[watchlist] WARN: the watchlist uses all ws slots; browsing other symbols will have no realtime");
             }
         }
@@ -1756,7 +1795,7 @@ async fn actor_main(
                         }
                         // TwelveData WS 名额（LRU）：该 symbol 第一次有人看时才需要申请。
                         // 名额已满则先取消订阅“最久没人看”的 symbol 并释放其状态，再订阅新的。
-                        if symbols.get(&symbol).map_or(false, |state| state.subscribers.is_empty()) {
+                        if !config.use_tv_ws && symbols.get(&symbol).map_or(false, |state| state.subscribers.is_empty()) {
                             let decision = ws_slots.request(&symbol, |held| {
                                 symbols.get(held).map_or(false, |state| !state.subscribers.is_empty())
                             });
@@ -1808,7 +1847,7 @@ async fn actor_main(
                                 state.subscribers.remove(&id);
                                 // 浏览器离开时不立刻取消 TwelveData 订阅（避免来回切换时重复暖机）；
                                 // 只记录“最近使用”，名额满时才按 LRU 踢掉最久没人看的 symbol。
-                                ws_slots.touch(&symbol);
+                                if !config.use_tv_ws { ws_slots.touch(&symbol); }
                                 if state.subscribers.is_empty() {
                                     state.idle_since_ms = Some(Utc::now().timestamp_millis());
                                 }
@@ -1835,6 +1874,15 @@ async fn actor_main(
                             }
                         }
                     }
+                    Cmd::TvBar { symbol, bar } => {
+                        if let Some(state) = symbols.get_mut(&symbol) {
+                            let mut changed = state.on_tv_bar(bar);
+                            if state.needs_backfill(Utc::now().timestamp_millis()) {
+                                changed |= backfill_cycle(&config, state, false).await > 0;
+                            }
+                            if changed { broadcast(state); }
+                        }
+                    }
                     Cmd::Resync => {
                         // WS 断线期间可能丢 tick：用 REST 补已走完的窗口，并合并当前窗口的缺失部分。
                         for state in symbols.values_mut() {
@@ -1849,7 +1897,11 @@ async fn actor_main(
             _ = ticker.tick() => {
                 let now_ms = Utc::now().timestamp_millis();
                 for state in symbols.values_mut() {
-                    let mut changed = state.flush_stale(now_ms);
+                    let mut changed = if config.use_tv_ws {
+                        false
+                    } else {
+                        state.flush_stale(now_ms)
+                    };
                     if state.needs_backfill(now_ms) {
                         changed |= backfill_cycle(&config, state, false).await > 0;
                     }
@@ -1871,7 +1923,7 @@ async fn actor_main(
                         config.idle_unsubscribe_ms / 60_000
                     );
                     let _ = sub_tx.send(SubCmd::Remove(symbol.clone()));
-                    ws_slots.remove(&symbol);
+                    if !config.use_tv_ws { ws_slots.remove(&symbol); }
                     symbols.remove(&symbol);
                 }
 
@@ -2075,6 +2127,125 @@ async fn twelvedata_supervisor(
     }
 }
 
+async fn tv_ws_supervisor(
+    url: String,
+    token: String,
+    cmd_tx: mpsc::UnboundedSender<Cmd>,
+    mut sub_rx: mpsc::UnboundedReceiver<SubCmd>,
+) {
+    let mut desired = BTreeSet::<String>::new();
+    let mut backoff = 1u64;
+    loop {
+        let endpoint = match reqwest::Url::parse(&url) {
+            Ok(mut parsed) => {
+                if !token.is_empty() && parsed.query_pairs().all(|(key, _)| key != "token") { parsed.query_pairs_mut().append_pair("token", &token); }
+                parsed
+            }
+            Err(error) => { eprintln!("[tv-ws] invalid URL: {error}"); return; }
+        };
+        let (socket, _) = match connect_async(endpoint.as_str()).await {
+            Ok(pair) => pair,
+            Err(error) => {
+                eprintln!("[tv-ws] connect failed: {error}");
+                // Keep consuming subscription changes while disconnected so a
+                // symbol added during backoff is included on the next connect.
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
+                    command = sub_rx.recv() => match command {
+                        Some(SubCmd::Add(symbol)) => { desired.insert(symbol); }
+                        Some(SubCmd::Remove(symbol)) => { desired.remove(&symbol); }
+                        None => return,
+                    }
+                }
+                backoff = (backoff * 2).min(30);
+                continue;
+            }
+        };
+        eprintln!("[tv-ws] connected");
+        backoff = 1;
+        let _ = cmd_tx.send(Cmd::Resync);
+        let (mut sink, mut stream) = socket.split();
+        let mut subscribed = BTreeSet::<String>::new();
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
+        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        heartbeat.tick().await;
+        for symbol in &desired {
+            let msg = json!({"action":"subscribe","symbol":symbol,"resolution":"3","count":2000});
+            if sink.send(ClientMessage::Text(msg.to_string().into())).await.is_ok() { subscribed.insert(symbol.clone()); }
+        }
+        let mut failed = false;
+        loop {
+            tokio::select! {
+                command = sub_rx.recv() => match command {
+                    Some(SubCmd::Add(symbol)) => {
+                        desired.insert(symbol.clone());
+                        if subscribed.insert(symbol.clone()) {
+                            let msg = json!({"action":"subscribe","symbol":symbol,"resolution":"3","count":2000});
+                            if let Err(error) = sink.send(ClientMessage::Text(msg.to_string().into())).await {
+                                eprintln!("[tv-ws] subscribe send failed: {error}"); failed = true; break;
+                            }
+                        }
+                    }
+                    Some(SubCmd::Remove(symbol)) => {
+                        desired.remove(&symbol);
+                        subscribed.remove(&symbol);
+                        let msg = json!({"action":"unsubscribe","symbol":symbol,"resolution":"3"});
+                        let _ = sink.send(ClientMessage::Text(msg.to_string().into())).await;
+                    }
+                    None => return,
+                },
+                incoming = stream.next() => match incoming {
+                    Some(Ok(ClientMessage::Text(text))) => {
+                        let Ok(msg) = serde_json::from_str::<Value>(&text) else { continue };
+                        match msg.get("type").and_then(Value::as_str) {
+                            Some("history") => {
+                                let Some(symbol) = msg.get("symbol").and_then(Value::as_str).map(normalize_symbol) else { continue };
+                                let Some(rows) = msg.get("bars").and_then(Value::as_array) else { continue };
+                                for row in rows {
+                                    let Some(time) = row.get("time").and_then(Value::as_i64) else { continue };
+                                    let (Some(open), Some(high), Some(low), Some(close)) = (json_f64(row.get("open")), json_f64(row.get("high")), json_f64(row.get("low")), json_f64(row.get("close"))) else { continue };
+                                    let _ = cmd_tx.send(Cmd::TvBar { symbol: symbol.clone(), bar: Bar {
+                                        time_ms: time,
+                                        open, high, low, close,
+                                        volume: json_f64(row.get("volume")).unwrap_or(0.0),
+                                    }});
+                                }
+                            }
+                            Some("bar") => {
+                                let Some(symbol) = msg.get("symbol").and_then(Value::as_str).map(normalize_symbol) else { continue };
+                                let Some(row) = msg.get("bar") else { continue };
+                                let Some(time_ms) = row.get("time").and_then(Value::as_i64) else { continue };
+                                let (Some(open), Some(high), Some(low), Some(close)) = (json_f64(row.get("open")), json_f64(row.get("high")), json_f64(row.get("low")), json_f64(row.get("close"))) else { continue };
+                                let bar = Bar { time_ms, open, high, low, close, volume: json_f64(row.get("volume")).unwrap_or(0.0) };
+                                let _ = cmd_tx.send(Cmd::TvBar { symbol, bar });
+                            }
+        Some("status") if msg.get("status").and_then(Value::as_str) == Some("reconnecting") => {
+                                let _ = cmd_tx.send(Cmd::Resync);
+                            }
+                            Some("error") => eprintln!("[tv-ws] server error: {text}"),
+                            _ => {}
+                        }
+                    }
+                    Some(Ok(ClientMessage::Ping(payload))) => { let _ = sink.send(ClientMessage::Pong(payload)).await; }
+                    Some(Ok(ClientMessage::Close(_))) | None => { failed = true; break; }
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => { eprintln!("[tv-ws] receive failed: {error}"); failed = true; break; }
+                },
+                _ = heartbeat.tick() => {
+                    let payload = json!({"action":"ping"}).to_string();
+                    if let Err(error) = sink.send(ClientMessage::Text(payload.into())).await {
+                        eprintln!("[tv-ws] ping failed: {error}"); failed = true; break;
+                    }
+                }
+            }
+        }
+        if failed {
+            eprintln!("[tv-ws] disconnected; reconnecting in 2s");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+}
+
 async fn send_subscribe<S>(sink: &mut S, symbol: &str)
 where
     S: futures_util::Sink<ClientMessage> + Unpin,
@@ -2187,6 +2358,19 @@ async fn main() -> anyhow::Result<()> {
     let analyze_url = env::var("CHAN_ANALYZE_URL")
         .unwrap_or_else(|_| "http://127.0.0.1:8002/api/chan/analyze".into());
     let twelvedata_key = env::var("TWELVEDATA_APIKEY").unwrap_or_default();
+    let use_tv_ws = env::var("REALTIME_TV_WS_ENABLED")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false);
+    if env::var("REALTIME_TV_WS_ENABLED").is_ok() && !use_tv_ws
+        && !matches!(env::var("REALTIME_TV_WS_ENABLED").unwrap_or_default().trim(), "0" | "false" | "no" | "off" | "")
+    {
+        eprintln!("[tv-ws] invalid REALTIME_TV_WS_ENABLED value; keeping TwelveData WS");
+    }
+    let tv_ws_url = env::var("TV_WS_URL").unwrap_or_else(|_| TV_WS_DEFAULT.to_string());
+    let tv_ws_token = env::var("TV_WS_TOKEN").unwrap_or_default();
+    if use_tv_ws && tv_ws_token.trim().is_empty() {
+        eprintln!("[tv-ws] REALTIME_TV_WS_ENABLED is on but TV_WS_TOKEN is empty; server will reject connections");
+    }
     let gapfill = env::var("REALTIME_GAPFILL")
         .map(|value| !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
         .unwrap_or(true);
@@ -2218,6 +2402,9 @@ async fn main() -> anyhow::Result<()> {
     let config = Arc::new(Config {
         analyze_url,
         twelvedata_key,
+        use_tv_ws,
+        tv_ws_url,
+        tv_ws_token,
         http,
         gapfill,
         database_url,
@@ -2245,7 +2432,12 @@ async fn main() -> anyhow::Result<()> {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Cmd>();
     let (sub_tx, sub_rx) = mpsc::unbounded_channel::<SubCmd>();
 
-    {
+    if config.use_tv_ws {
+        println!("[realtime] market data source: TradingView WS");
+        let (api_url, token, cmd_tx, sub_rx) = (config.tv_ws_url.clone(), config.tv_ws_token.clone(), cmd_tx.clone(), sub_rx);
+        tokio::spawn(tv_ws_supervisor(api_url, token, cmd_tx, sub_rx));
+    } else {
+        println!("[realtime] market data source: TwelveData WS");
         let api_key = config.twelvedata_key.clone();
         let cmd_tx = cmd_tx.clone();
         tokio::spawn(twelvedata_supervisor(api_key, cmd_tx, sub_rx));
@@ -2271,7 +2463,7 @@ async fn main() -> anyhow::Result<()> {
         .with_state(AppState { cmd_tx });
 
     let listener = TcpListener::bind(addr).await?;
-    println!("realtime Chan API (TwelveData) listening on {addr}");
+    println!("realtime Chan API listening on {addr}");
     axum::serve(listener, app).await?;
     Ok(())
 }
