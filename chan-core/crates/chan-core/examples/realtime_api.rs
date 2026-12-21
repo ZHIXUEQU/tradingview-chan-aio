@@ -258,8 +258,10 @@ enum Cmd {
     },
     /// Complete 3m bar update from the TradingView bridge.
     TvBar { symbol: String, bar: Bar },
-    /// TwelveData WS（重）连成功：断线期间可能丢 tick，需要用 REST 重新对账。
+    /// TwelveData WS reconnected; reconcile every active symbol as before.
     Resync,
+    /// TradingView reported a reset for these specific symbols.
+    TvResync(Vec<String>),
 }
 
 enum SubCmd {
@@ -1884,11 +1886,21 @@ async fn actor_main(
                         }
                     }
                     Cmd::Resync => {
-                        // WS 断线期间可能丢 tick：用 REST 补已走完的窗口，并合并当前窗口的缺失部分。
+                        // Preserve TwelveData's existing reconnect reconciliation behavior.
                         for state in symbols.values_mut() {
                             state.backfill_attempts = 0;
                             if backfill_cycle(&config, state, true).await > 0 {
                                 broadcast(state);
+                            }
+                        }
+                    }
+                    Cmd::TvResync(symbols_to_sync) => {
+                        for symbol in symbols_to_sync {
+                            if let Some(state) = symbols.get_mut(&symbol) {
+                                state.backfill_attempts = 0;
+                                if backfill_cycle(&config, state, true).await > 0 {
+                                    broadcast(state);
+                                }
                             }
                         }
                     }
@@ -1924,6 +1936,7 @@ async fn actor_main(
                     );
                     let _ = sub_tx.send(SubCmd::Remove(symbol.clone()));
                     if !config.use_tv_ws { ws_slots.remove(&symbol); }
+                    pinned_symbols.retain(|pinned| pinned != &symbol);
                     symbols.remove(&symbol);
                 }
 
@@ -2163,9 +2176,10 @@ async fn tv_ws_supervisor(
         };
         eprintln!("[tv-ws] connected");
         backoff = 1;
-        let _ = cmd_tx.send(Cmd::Resync);
+        let _ = cmd_tx.send(Cmd::TvResync(desired.iter().cloned().collect()));
         let (mut sink, mut stream) = socket.split();
         let mut subscribed = BTreeSet::<String>::new();
+        let mut last_resync_ms = BTreeMap::<String, i64>::new();
         let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         heartbeat.tick().await;
@@ -2219,10 +2233,25 @@ async fn tv_ws_supervisor(
                                 let bar = Bar { time_ms, open, high, low, close, volume: json_f64(row.get("volume")).unwrap_or(0.0) };
                                 let _ = cmd_tx.send(Cmd::TvBar { symbol, bar });
                             }
-        Some("status") if msg.get("status").and_then(Value::as_str) == Some("reconnecting") => {
-                                let _ = cmd_tx.send(Cmd::Resync);
+                            Some("status") if msg.get("status").and_then(Value::as_str) == Some("reconnecting") => {
+                                let symbol = msg.get("symbol").and_then(Value::as_str).map(normalize_symbol);
+                                let now_ms = Utc::now().timestamp_millis();
+                                if let Some(symbol) = symbol {
+                                    let should_sync = last_resync_ms.get(&symbol).map_or(true, |last| now_ms - last >= 60_000);
+                                    if should_sync {
+                                        last_resync_ms.insert(symbol.clone(), now_ms);
+                                        let _ = cmd_tx.send(Cmd::TvResync(vec![symbol]));
+                                    }
+                                } else {
+                                    let symbols: Vec<String> = desired.iter().filter(|symbol| {
+                                        last_resync_ms.get(*symbol).map_or(true, |last| now_ms - last >= 60_000)
+                                    }).cloned().collect();
+                                    for symbol in &symbols { last_resync_ms.insert(symbol.clone(), now_ms); }
+                                    if !symbols.is_empty() { let _ = cmd_tx.send(Cmd::TvResync(symbols)); }
+                                }
                             }
                             Some("error") => eprintln!("[tv-ws] server error: {text}"),
+                            Some("pong") => {}
                             _ => {}
                         }
                     }
