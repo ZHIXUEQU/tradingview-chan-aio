@@ -24,7 +24,7 @@ function retryAfterMs(res: Response, fallbackMs: number): number {
  * not the REST endpoint — browsers block the REST call with CORS when the
  * chart is served from another origin, while WebSocket is exempt from CORS.
  */
-const TV_WS_SOCKET = 'wss://tvws.kq2022.eu.org/tv/ws';
+const TV_WS_SOCKET = 'wss://tvrt.kq2022.eu.org/tv/ws';
 /** Hard cap on bars requested per history call; keep <= server HISTORY_BARS (.env, max 5000). */
 const TV_WS_MAX_COUNT = 2000;
 /** History wait budget. */

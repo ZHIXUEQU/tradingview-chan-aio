@@ -85,7 +85,7 @@ describe('TwelveDataProvider.getBars — all timeframes go to tv-ws-server', () 
         const pending = new TwelveDataProvider('k', 'test-token').getBars('QQQ', '3', { limit: 500 });
 
         expect(sockets.length).toBe(1);
-        expect(sockets[0]!.url).toBe('wss://tvws.kq2022.eu.org/tv/ws?token=test-token');
+        expect(sockets[0]!.url).toBe('wss://tvrt.kq2022.eu.org/tv/ws?token=test-token');
         sockets[0]!.onopen!();
         expect(sockets[0]!.sent).toEqual([
             JSON.stringify({ action: 'subscribe', symbol: 'NASDAQ:QQQ', resolution: '3', count: 500 }),
@@ -105,7 +105,7 @@ describe('TwelveDataProvider.getBars — all timeframes go to tv-ws-server', () 
         const pending = new TwelveDataProvider('k', 'test-token').getBars('QQQ', '5', { limit: 500 });
 
         expect(sockets.length).toBe(1);
-        expect(sockets[0]!.url).toBe('wss://tvws.kq2022.eu.org/tv/ws?token=test-token');
+        expect(sockets[0]!.url).toBe('wss://tvrt.kq2022.eu.org/tv/ws?token=test-token');
         sockets[0]!.onopen!();
         expect(sockets[0]!.sent).toEqual([
             JSON.stringify({ action: 'subscribe', symbol: 'NASDAQ:QQQ', resolution: '5', count: 500 }),
@@ -209,7 +209,7 @@ describe('TwelveDataProvider.subscribe — 3m uses the tv-ws-server WebSocket', 
             const unsub = new TwelveDataProvider('k', 'test-token').subscribe('QQQ', '3', (b) => seen.push(b.time));
 
             expect(sockets.length).toBe(1);
-            expect(sockets[0]!.url).toBe('wss://tvws.kq2022.eu.org/tv/ws?token=test-token');
+            expect(sockets[0]!.url).toBe('wss://tvrt.kq2022.eu.org/tv/ws?token=test-token');
             sockets[0]!.onopen!();
             expect(sockets[0]!.sent).toEqual([
                 JSON.stringify({ action: 'subscribe', symbol: 'NASDAQ:QQQ', resolution: '3', count: 1000 }),

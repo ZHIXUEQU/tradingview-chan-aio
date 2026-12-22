@@ -56,12 +56,14 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::mpsc,
     time::MissedTickBehavior,
 };
 use tokio_postgres::{types::Type, Client, NoTls};
-use tokio_tungstenite::{connect_async, tungstenite::Message as ClientMessage};
+use tokio_tungstenite::{
+    client_async_tls_with_config, connect_async, tungstenite::Message as ClientMessage, Connector,
+};
 use tokio_tungstenite::WebSocketStream;
 
 // ---------------------------------------------------------------------------
@@ -1560,7 +1562,8 @@ fn is_realtime_resolution(resolution: &str) -> bool {
 // 关注列表（固定订阅）：不依赖浏览器，启动后一直订阅并计算，信号照常推给 realtime_analyze_api
 //
 // 环境变量（都可选；不配 REALTIME_WATCHLIST 就完全不启用，行为和以前一样）：
-//   REALTIME_WATCHLIST=QQQ,SPY,SOXL,YINN   固定订阅的股票，逗号分隔
+//   REALTIME_WATCHLIST='[{"ip":"203.0.113.10","symbols":["QQQ","SPY"]}]'
+//   固定订阅股票按目标 IP 分组；[] 表示禁用固定关注
 //   REALTIME_REWARM_ET=09:13               每个交易日（周一到周五）美东这个时刻，把固定股票的状态
 //                                          丢掉并从数据库重新暖机；必须早于 09:30，默认 09:13
 //
@@ -1570,6 +1573,60 @@ fn is_realtime_resolution(resolution: &str) -> bool {
 // 只有 09:30–16:00 的数据进入 K 线：tick 在 on_tick 里按时段过滤，REST 补洞只取当天盘中。
 // ---------------------------------------------------------------------------
 
+// Cloudflare's public Origin CA RSA root (not any server's leaf certificate).
+// Source: https://developers.cloudflare.com/ssl/static/origin_ca_rsa_root.pem
+// Keep the normal WebPKI roots as well, since non-pinned/default connections may
+// still terminate at a publicly trusted Cloudflare edge certificate.
+const CLOUDFLARE_ORIGIN_CA_ROOT_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIEADCCAuigAwIBAgIID+rOSdTGfGcwDQYJKoZIhvcNAQELBQAwgYsxCzAJBgNV\n\
+BAYTAlVTMRkwFwYDVQQKExBDbG91ZEZsYXJlLCBJbmMuMTQwMgYDVQQLEytDbG91\n\
+ZEZsYXJlIE9yaWdpbiBTU0wgQ2VydGlmaWNhdGUgQXV0aG9yaXR5MRYwFAYDVQQH\n\
+Ew1TYW4gRnJhbmNpc2NvMRMwEQYDVQQIEwpDYWxpZm9ybmlhMB4XDTE5MDgyMzIx\n\
+MDgwMFoXDTI5MDgxNTE3MDAwMFowgYsxCzAJBgNVBAYTAlVTMRkwFwYDVQQKExBD\n\
+bG91ZEZsYXJlLCBJbmMuMTQwMgYDVQQLEytDbG91ZEZsYXJlIE9yaWdpbiBTU0wg\n\
+Q2VydGlmaWNhdGUgQXV0aG9yaXR5MRYwFAYDVQQHEw1TYW4gRnJhbmNpc2NvMRMw\n\
+EQYDVQQIEwpDYWxpZm9ybmlhMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKC\n\
+AQEAwEiVZ/UoQpHmFsHvk5isBxRehukP8DG9JhFev3WZtG76WoTthvLJFRKFCHXm\n\
+V6Z5/66Z4S09mgsUuFwvJzMnE6Ej6yIsYNCb9r9QORa8BdhrkNn6kdTly3mdnykb\n\
+OomnwbUfLlExVgNdlP0XoRoeMwbQ4598foiHblO2B/LKuNfJzAMfS7oZe34b+vLB\n\
+yrP/1bgCSLdc1AxQc1AC0EsQQhgcyTJNgnG4va1c7ogPlwKyhbDyZ4e59N5lbYPJ\n\
+SmXI/cAe3jXj1FBLJZkwnoDKe0v13xeF+nF32smSH0qB7aJX2tBMW4TWtFPmzs5I\n\
+lwrFSySWAdwYdgxw180yKU0dvwIDAQABo2YwZDAOBgNVHQ8BAf8EBAMCAQYwEgYD\n\
+VR0TAQH/BAgwBgEB/wIBAjAdBgNVHQ4EFgQUJOhTV118NECHqeuU27rhFnj8KaQw\n\
+HwYDVR0jBBgwFoAUJOhTV118NECHqeuU27rhFnj8KaQwDQYJKoZIhvcNAQELBQAD\n\
+ggEBAHwOf9Ur1l0Ar5vFE6PNrZWrDfQIMyEfdgSKofCdTckbqXNTiXdgbHs+TWoQ\n\
+wAB0pfJDAHJDXOTCWRyTeXOseeOi5Btj5CnEuw3P0oXqdqevM1/+uWp0CM35zgZ8\n\
+VD4aITxity0djzE6Qnx3Syzz+ZkoBgTnNum7d9A66/V636x4vTeqbZFBr9erJzgz\n\
+hhurjcoacvRNhnjtDRM0dPeiCJ50CP3wEYuvUzDHUaowOsnLCjQIkWbR7Ni6KEIk\n\
+MOz2U0OBSif3FTkhCgZWQKOOLo1P42jHC3ssUZAtVNXrCk3fw9/E15k8NPkBazZ6\n\
+0iykLhH1trywrKRMVw67F44IE8Y=\n\
+-----END CERTIFICATE-----\n";
+
+fn decode_pem_certificate(pem: &str) -> anyhow::Result<Vec<u8>> {
+    let mut der = Vec::new();
+    let mut accumulator = 0u32;
+    let mut bits = 0u8;
+    let body: String = pem.lines().filter(|line| !line.starts_with("-----")).collect();
+    for byte in body.bytes().filter(|byte| byte.is_ascii_alphanumeric() || *byte == b'+' || *byte == b'/') {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => unreachable!(),
+        } as u32;
+        accumulator = (accumulator << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            der.push(((accumulator >> bits) & 0xff) as u8);
+        }
+    }
+    if der.is_empty() { anyhow::bail!("Cloudflare Origin CA root PEM is empty"); }
+    Ok(der)
+}
+
 // >>> watchlist-begin (单元测试通过 include! 抽取这一段，保持标记不变)
 
 const WATCHLIST_REWARM_DEFAULT_MINUTE: i64 = 9 * 60 + 13; // 美东 09:13
@@ -1578,7 +1635,45 @@ const WATCHLIST_PIN_MAX_ATTEMPTS: u32 = 5;
 
 struct WatchlistSettings {
     symbols: Vec<String>,
+    routes: BTreeMap<String, String>,
     rewarm_minute: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct WatchlistGroup {
+    ip: String,
+    symbols: Vec<String>,
+}
+
+fn parse_watchlist_groups(raw: &str) -> Vec<WatchlistGroup> {
+    if raw.trim().is_empty() || raw.trim() == "[]" { return Vec::new(); }
+    let parsed: Vec<WatchlistGroup> = match serde_json::from_str(raw) {
+        Ok(groups) => groups,
+        Err(error) => {
+            eprintln!("[watchlist] invalid REALTIME_WATCHLIST JSON: {error}; watchlist disabled");
+            return Vec::new();
+        }
+    };
+    let mut groups_out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for group in parsed {
+        let ip = group.ip.trim().to_string();
+        if ip.parse::<std::net::IpAddr>().is_err() {
+            eprintln!("[watchlist] ignore invalid target IP {ip:?}");
+            continue;
+        }
+        let mut symbols = Vec::new();
+        for symbol in group.symbols {
+            let symbol = symbol.trim().to_ascii_uppercase();
+            let valid = !symbol.is_empty() && symbol.len() <= 16
+                && symbol.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+            if !valid { eprintln!("[watchlist] ignore invalid symbol {symbol:?}"); continue; }
+            if seen.insert(symbol.clone()) { symbols.push(symbol); }
+            else { eprintln!("[watchlist] ignore duplicate symbol {symbol}"); }
+        }
+        if !symbols.is_empty() { groups_out.push(WatchlistGroup { ip, symbols }); }
+    }
+    groups_out
 }
 
 /// "qqq, SPY ,qqq,BRK.B,bad symbol" -> ["QQQ", "SPY", "BRK.B"]（大写、去空格、去重、丢弃非法项）
@@ -1617,7 +1712,15 @@ fn parse_rewarm_minute(raw: &str) -> Option<i64> {
 }
 
 fn load_watchlist_settings() -> WatchlistSettings {
-    let symbols = parse_watchlist(&env::var("REALTIME_WATCHLIST").unwrap_or_default());
+    let groups = parse_watchlist_groups(&env::var("REALTIME_WATCHLIST").unwrap_or_default());
+    let mut symbols = Vec::new();
+    let mut routes = BTreeMap::new();
+    for group in groups {
+        for symbol in group.symbols {
+            routes.insert(symbol.clone(), group.ip.clone());
+            symbols.push(symbol);
+        }
+    }
     let mut rewarm_minute = WATCHLIST_REWARM_DEFAULT_MINUTE;
     if let Ok(raw) = env::var("REALTIME_REWARM_ET") {
         if !raw.trim().is_empty() {
@@ -1628,7 +1731,7 @@ fn load_watchlist_settings() -> WatchlistSettings {
             }
         }
     }
-    WatchlistSettings { symbols, rewarm_minute }
+    WatchlistSettings { symbols, routes, rewarm_minute }
 }
 
 fn et_date_of_ms(ms: i64) -> Option<NaiveDate> {
@@ -2143,11 +2246,33 @@ async fn twelvedata_supervisor(
 async fn tv_ws_supervisor(
     url: String,
     token: String,
+    target_ip: Option<String>,
     cmd_tx: mpsc::UnboundedSender<Cmd>,
     mut sub_rx: mpsc::UnboundedReceiver<SubCmd>,
 ) {
     let mut desired = BTreeSet::<String>::new();
     let mut backoff = 1u64;
+    let target_tls_config = if target_ip.is_some() {
+        let mut roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let root_der = match decode_pem_certificate(CLOUDFLARE_ORIGIN_CA_ROOT_PEM) {
+            Ok(der) => der,
+            Err(error) => {
+                eprintln!("[tv-ws] failed to decode bundled Cloudflare Origin CA root: {error:#}");
+                return;
+            }
+        };
+        if let Err(error) = roots.add(rustls::pki_types::CertificateDer::from(root_der)) {
+            eprintln!("[tv-ws] failed to add bundled Cloudflare Origin CA root: {error}");
+            return;
+        }
+        Some(Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        ))
+    } else {
+        None
+    };
     loop {
         let endpoint = match reqwest::Url::parse(&url) {
             Ok(mut parsed) => {
@@ -2156,10 +2281,28 @@ async fn tv_ws_supervisor(
             }
             Err(error) => { eprintln!("[tv-ws] invalid URL: {error}"); return; }
         };
-        let (socket, _) = match connect_async(endpoint.as_str()).await {
+        let connection = if let Some(ip) = target_ip.as_deref() {
+            let port = endpoint.port_or_known_default().unwrap_or(443);
+            match ip.parse::<std::net::IpAddr>() {
+                Ok(ip_addr) => match TcpStream::connect(SocketAddr::new(ip_addr, port)).await {
+                    Ok(stream) => client_async_tls_with_config(
+                        endpoint.as_str(),
+                        stream,
+                        None,
+                        target_tls_config.as_ref().map(|config| Connector::Rustls(Arc::clone(config))),
+                    )
+                        .await.map_err(|error| error.to_string()),
+                    Err(error) => Err(error.to_string()),
+                },
+                Err(error) => Err(error.to_string()),
+            }
+        } else {
+            connect_async(endpoint.as_str()).await.map_err(|error| error.to_string())
+        };
+        let (socket, _) = match connection {
             Ok(pair) => pair,
             Err(error) => {
-                eprintln!("[tv-ws] connect failed: {error}");
+                eprintln!("[tv-ws] connect failed target_ip={:?}: {error}", target_ip);
                 // Keep consuming subscription changes while disconnected so a
                 // symbol added during backoff is included on the next connect.
                 tokio::select! {
@@ -2269,8 +2412,42 @@ async fn tv_ws_supervisor(
             }
         }
         if failed {
-            eprintln!("[tv-ws] disconnected; reconnecting in 2s");
+            eprintln!("[tv-ws] target_ip={:?} disconnected; reconnecting in 2s", target_ip);
             tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+}
+
+/// 将 actor 的订阅命令按 REALTIME_WATCHLIST 中的 symbol→IP 映射分发到独立连接。
+/// 未列入固定映射的普通订阅仍使用 TV_WS_URL 的默认 DNS 连接。
+async fn tv_ws_router(
+    url: String,
+    token: String,
+    cmd_tx: mpsc::UnboundedSender<Cmd>,
+    mut sub_rx: mpsc::UnboundedReceiver<SubCmd>,
+) {
+    let settings = load_watchlist_settings();
+    let routes = settings.routes;
+    let mut senders = BTreeMap::<String, mpsc::UnboundedSender<SubCmd>>::new();
+
+    let (default_tx, default_rx) = mpsc::unbounded_channel();
+    tokio::spawn(tv_ws_supervisor(url.clone(), token.clone(), None, cmd_tx.clone(), default_rx));
+    senders.insert(String::new(), default_tx);
+
+    let target_ips: BTreeSet<String> = routes.values().cloned().collect();
+    for ip in target_ips {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(tv_ws_supervisor(url.clone(), token.clone(), Some(ip.clone()), cmd_tx.clone(), rx));
+        senders.insert(ip, tx);
+    }
+
+    while let Some(command) = sub_rx.recv().await {
+        let symbol = match &command {
+            SubCmd::Add(symbol) | SubCmd::Remove(symbol) => symbol,
+        };
+        let key = routes.get(symbol).cloned().unwrap_or_default();
+        if let Some(sender) = senders.get(&key) {
+            let _ = sender.send(command);
         }
     }
 }
@@ -2464,7 +2641,7 @@ async fn main() -> anyhow::Result<()> {
     if config.use_tv_ws {
         println!("[realtime] market data source: TradingView WS");
         let (api_url, token, cmd_tx, sub_rx) = (config.tv_ws_url.clone(), config.tv_ws_token.clone(), cmd_tx.clone(), sub_rx);
-        tokio::spawn(tv_ws_supervisor(api_url, token, cmd_tx, sub_rx));
+        tokio::spawn(tv_ws_router(api_url, token, cmd_tx, sub_rx));
     } else {
         println!("[realtime] market data source: TwelveData WS");
         let api_key = config.twelvedata_key.clone();
