@@ -121,8 +121,8 @@
     "vitest": "^4.1.0"
   },
   "dependencies": {
-    "@luxalgo/vela-pinets": "^0.3.6",
-    "pinets": "^0.13.1",
+    "@luxalgo/vela-pinets": "^0.3.7",
+    "pinets": "^0.13.2",
     "@luxalgo/vela-ui": "^0.4.7"
   },
   "skills": [
