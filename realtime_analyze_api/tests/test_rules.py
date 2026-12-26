@@ -91,7 +91,7 @@ def test_cold_start_is_baseline_and_silent():
     store = MemStore()
     plan = run(store, snap("10:00", (D0, U1, D2_UNSURE)))
     assert plan.mode == "baseline"
-    assert len(plan.new_events) == 2 and all(e.is_baseline for e in plan.new_events)
+    assert len(plan.new_events) == 3 and all(e.is_baseline for e in plan.new_events)  # 2 笔确认 + 1 虚笔预警（基线静默）
     assert store.notifications == []
 
 
@@ -99,9 +99,10 @@ def test_new_confirmed_bi_merges_next_bi_start():
     store = MemStore()
     run(store, snap("10:00", (D0, U1, D2_UNSURE)))
     plan = run(store, snap("10:03", (D0, U1, D2_SURE, U3_UNSURE)))
-    assert plan.mode == "normal" and len(plan.new_events) == 1
-    [text] = texts(store)
+    assert plan.mode == "normal" and len(plan.new_events) == 2  # 笔确认 + 新虚笔预警
+    text, warn_text = texts(store)
     assert "向下笔确认" in text and "向上笔开始（未确认）" in text
+    assert "虚笔预警（未确认）" in warn_text
     assert "【缠论实时】QQQ 3m" in text and "美东" in text and "北京" in text
 
 
@@ -110,14 +111,14 @@ def test_same_snapshot_twice_is_not_renotified():
     run(store, snap("10:00", (D0, U1, D2_UNSURE)))
     run(store, snap("10:03", (D0, U1, D2_SURE, U3_UNSURE)))
     run(store, snap("10:03", (D0, U1, D2_SURE, U3_UNSURE)))
-    assert len(store.sent()) == 1
+    assert len(store.sent()) == 2  # 笔确认 + 虚笔预警，各一条不重复
 
 
 def test_several_new_bi_in_one_snapshot_become_one_message():
     store = MemStore()
     run(store, snap("09:45", (D0,)))
     run(store, snap("10:03", (D0, U1, D2_SURE, U3_UNSURE)))  # 一次补出 2 笔
-    assert len(store.sent()) == 1
+    assert len(store.sent()) == 2  # 2 笔确认合并一条 + 虚笔预警一条
     text = texts(store)[0]
     assert text.count("笔确认") == 2 and text.count("笔开始") == 1
 
@@ -129,7 +130,7 @@ def test_stale_bi_is_recorded_as_skipped_not_sent():
     plan = run(store, snap("11:30", (D0, U1, D2_SURE, U3_UNSURE)))
     assert store.sent() == []
     assert any(n.status == "skipped" and n.skip_reason == "stale" for n in store.notifications)
-    assert len(plan.new_events) == 2
+    assert len(plan.new_events) == 3  # 2 笔确认 + 1 虚笔预警（均 stale 跳过）
 
 
 def test_resync_after_long_gap_is_baseline_again():
@@ -270,10 +271,10 @@ def test_other_active_server_pending_event_is_left_alone():
     run(store, snap("10:03", (D0, U1, D2_SURE, U3_UNSURE)), cfg(A))
     run(store, snap("10:06", (D0, U1, D2_SURE, U3_UNSURE), (BUY_T2_UNSURE,)), cfg(A))
     run(store, snap("10:09", (D0, U1, D2_SURE, U3_UNSURE), (BUY_T2_UNSURE,)), cfg(A))  # A 预警
-    assert [n.ntype for n in store.sent()] == ["confirmed", "warning"]
+    assert [n.ntype for n in store.sent()] == ["confirmed", "warning", "warning"]  # 笔确认+虚笔预警+买卖点预警
     # B（A 仍活跃）收到一份“买卖点不在了”的快照：B 不能撤销 A 的预警
     run(store, snap("10:09", (D0, U1, D2_SURE, U3_UNSURE)), cfg(B))
-    assert [n.ntype for n in store.sent()] == ["confirmed", "warning"]
+    assert [n.ntype for n in store.sent()] == ["confirmed", "warning", "warning"]  # 笔确认+虚笔预警+买卖点预警
 
 
 def test_pending_event_of_inactive_server_expires_on_the_other():
@@ -286,7 +287,7 @@ def test_pending_event_of_inactive_server_expires_on_the_other():
     run(store, snap("10:30", (D0, U1, D2_SURE, U3_UNSURE)), cfg(B))  # B 冷启动
     key = ("QQQ", "3m", "bsp", "buy|down|2026/12/10 09:57")
     assert store.events[key].state == "expired"
-    assert [n.ntype for n in store.sent()] == ["confirmed", "warning"]  # 过期不发撤销
+    assert [n.ntype for n in store.sent()] == ["confirmed", "warning", "warning"]  # 笔确认+虚笔预警+买卖点预警  # 过期不发撤销
 
 
 def test_confirmation_by_other_server_still_notifies_once():

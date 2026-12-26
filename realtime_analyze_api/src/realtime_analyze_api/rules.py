@@ -7,6 +7,9 @@
 事件
   笔（bi）：只对 is_sure=True 的笔生成事件，键 = 方向|起点时间。每确认一笔发一条消息，
             消息里合并“下一笔开始”。已确认的笔后面永远跟着一根未确认的笔，所以不需要防抖。
+  虚笔预警（bi_warn）：快照尾部未确认笔首次出现（起点分型开始形成）时推一条预警，
+            键同笔（方向|起点时间）；同一虚笔只推一次，端点延伸不重复推；
+            虚笔消失不补发撤销，转确认走 bi 的确认消息；新起点的新虚笔可再推。
   买卖点（bsp）：键 = 买卖|所属笔方向|所属笔起点时间（不含价格、不含类型）。
             candidate(连续出现不足) -> warning(预警) -> confirmed(确认) / cancelled(撤销)
             类型或价格变化只更新 payload，不当作新事件。
@@ -45,6 +48,7 @@ class RuleConfig:
     resync_gap_minutes: int = 10
     prefix: str = "【缠论实时】"
     extra_tz: str = "Asia/Shanghai"
+    bi_warn_enabled: bool = True  # 虚笔预警开关，默认开
 
 
 @dataclass
@@ -129,6 +133,8 @@ def bsp_is_sure(bsp: dict[str, Any]) -> bool:
 def keys_in_snapshot(snap: dict[str, Any]) -> tuple[list[str], list[str]]:
     """快照里出现的（笔键, 买卖点键），store 用它去库里查已有事件。"""
     bi_keys = [k for b in snap["bi"] if b.get("is_sure") and (k := bi_key(b))]
+    if snap["bi"] and not snap["bi"][-1].get("is_sure") and (k := bi_key(snap["bi"][-1])):
+        bi_keys.append(k)  # 尾部虚笔的键，store 用它查 bi_warn 已有事件去重
     bsp_keys = [k for b in snap["bsp"] if (k := bsp_key(b))]
     return bi_keys, bsp_keys
 
@@ -196,6 +202,8 @@ def plan_snapshot(
         return seen is not None and (now - seen) <= gap
 
     _plan_bi(snap, cfg, existing, plan, resync, fresh)
+    if cfg.bi_warn_enabled:
+        _plan_bi_warn(snap, cfg, existing, plan, resync, fresh)
     _plan_bsp(snap, cfg, existing, plan, resync, fresh, peer_active)
     return plan
 
@@ -233,6 +241,31 @@ def _plan_bi(snap, cfg: RuleConfig, existing, plan: Plan, resync: bool, fresh) -
     if stale_items:  # 过时的只留一条 skipped 记录，便于干跑时调阈值
         text = messages.bi_message(cfg.prefix, cfg.extra_tz, snap, [(b, n) for _e, b, n in stale_items])
         stale_items[-1][0].notify = NotifyIntent("confirmed", text, skip_reason="stale")
+
+
+def _plan_bi_warn(snap, cfg: RuleConfig, existing, plan: Plan, resync: bool, fresh) -> None:
+    """虚笔预警：尾部未确认笔首次出现推一次；已有事件（延伸/重现同起点）不重复推。"""
+    if not snap["bi"]:
+        return
+    bi = snap["bi"][-1]
+    key = bi_key(bi)
+    if bi.get("is_sure") or key is None or ("bi_warn", key) in existing:
+        return
+    formed = parse_et(bi.get("begin_time"))
+    event = NewEvent(
+        kind="bi_warn",
+        key=key,
+        state="warning",
+        is_baseline=resync,
+        seen_count=1,
+        formed_et=bi.get("begin_time"),
+        formed_at=formed,
+        payload=_bi_payload(bi, None),
+    )
+    if not resync:
+        text = messages.bi_warn_message(cfg.prefix, cfg.extra_tz, snap, bi)
+        event.notify = NotifyIntent("warning", text, None if fresh(formed) else "stale")
+    plan.new_events.append(event)
 
 
 # ----------------------------------------------------------------------

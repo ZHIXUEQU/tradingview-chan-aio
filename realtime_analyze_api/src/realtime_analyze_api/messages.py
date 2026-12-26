@@ -92,3 +92,17 @@ def bsp_message(
         minutes = max(0, int((last - formed).total_seconds() // 60))
         lines[-1] += f"，距形成 {minutes} 分钟"
     return "\n".join(lines)
+
+
+def bi_warn_message(prefix: str, extra_tz: str, snap: dict[str, Any], bi: dict[str, Any]) -> str:
+    """虚笔预警：未确认笔的起点分型开始形成时推一次，标注未确认，与笔确认明确区分。"""
+    fractal = "底分型" if bi.get("dir") == "up" else "顶分型"
+    begin = parse_et(bi.get("begin_time"))
+    when = f"美东 {et_short(begin)}" if begin else "时间未知"
+    lines = [
+        _head(prefix, snap),
+        f"⚠️ 虚笔预警（未确认）{arrow(bi.get('dir'))} {dir_cn(bi.get('dir'))}笔形成中，"
+        f"{fractal}自 {when}，{price(bi.get('begin_price'))}",
+        _now_line(snap, extra_tz),
+    ]
+    return "\n".join(lines)

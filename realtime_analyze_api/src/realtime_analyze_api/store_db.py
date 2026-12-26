@@ -38,7 +38,7 @@ SELECT e.id, e.kind, e.event_key, e.state, e.owner_source, e.is_baseline, e.seen
                  AND n.status IN ('pending', 'sent', 'dry_run')) AS warned
 FROM ra_event e
 WHERE e.symbol = %s AND e.level = %s
-  AND ( (e.kind = 'bi'  AND e.event_key = ANY(%s::text[]))
+  AND ( (e.kind IN ('bi', 'bi_warn') AND e.event_key = ANY(%s::text[]))
      OR (e.kind = 'bsp' AND (e.event_key = ANY(%s::text[]) OR e.state IN ('candidate', 'warning'))) )
 """
 
@@ -104,6 +104,7 @@ def rule_config(settings: Settings) -> RuleConfig:
         resync_gap_minutes=settings.resync_gap_minutes,
         prefix=settings.message_prefix,
         extra_tz=settings.display_extra_tz,
+        bi_warn_enabled=settings.bi_warn_enabled,
     )
 
 

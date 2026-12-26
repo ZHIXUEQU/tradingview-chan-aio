@@ -43,7 +43,7 @@ class MemStore:
             for (sym, lvl, kind, key), ev in self.events.items()
             if sym == symbol and lvl == level
             and (
-                (kind == "bi" and key in bi_keys)
+                (kind in ("bi", "bi_warn") and key in bi_keys)
                 or (kind == "bsp" and (key in bsp_keys or ev.state in rules.PENDING_STATES))
             )
         }

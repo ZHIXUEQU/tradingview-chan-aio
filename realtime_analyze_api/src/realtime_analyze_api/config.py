@@ -88,6 +88,7 @@ class Settings:
     # Discord 渠道（和 Telegram 发同样的内容）。放在最后并带默认值，不影响已有的构造方式。
     discord_webhook_url: str = ""
     discord_enabled: bool = False
+    bi_warn_enabled: bool = True  # 虚笔预警，BI_WARN_ENABLED=false 可关
 
     @property
     def notify_enabled(self) -> bool:
@@ -126,6 +127,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         discord_webhook_url=_text(env, "DISCORD_WEBHOOK_URL"),
         # 配置了 DISCORD_WEBHOOK_URL 就默认开启；想暂时关掉但保留地址，设 DISCORD_ENABLED=false
         discord_enabled=bool(_text(env, "DISCORD_WEBHOOK_URL")) and _bool(env, "DISCORD_ENABLED", True),
+        bi_warn_enabled=_bool(env, "BI_WARN_ENABLED", True),
     )
 
 

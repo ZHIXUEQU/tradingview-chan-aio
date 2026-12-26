@@ -110,6 +110,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
             resync_gap_minutes=args.resync_gap_minutes or settings.resync_gap_minutes,
             prefix=settings.message_prefix,
             extra_tz=settings.display_extra_tz,
+            bi_warn_enabled=settings.bi_warn_enabled,
         )
         before = len(store.notifications)
         plan = store.run(payload, cfg, received_at)
