@@ -129,7 +129,7 @@ class WorkflowConfig:
   dryrun_enabled: bool = True        # 总开关
   dryrun_scan: bool = True           # 信号扫描
   dryrun_notify: bool = True         # 日报 Discord+邮件
-  dryrun_execute: bool = False       # 虚拟成交（验证后再开）
+  dryrun_execute: bool = True       # 虚拟成交（验证后再开）
 
 
 def normalize_bool(v) -> bool:
