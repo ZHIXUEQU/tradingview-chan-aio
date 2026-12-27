@@ -293,6 +293,12 @@ def run_dryrun(target_date: str, switches: DryRunSwitches | None = None,
     switches = switches or DryRunSwitches()
     store = store or PgStore()
     bars = bars_by_key if bars_by_key is not None else load_bars(symbols or DEFAULT_SYMBOLS)
+    # target 为自然日时对齐到 kline 最新交易日（周一早上 target=周日 -> 上周五）
+    _dates = [str(df["time"].max())[:10] for df in bars.values()
+              if df is not None and len(df) and "time" in df]
+    _le = [d for d in _dates if d <= target_date]
+    if _le:
+        target_date = max(_le)
     scan_stats = {"signals": 0, "vetoed": 0, "recorded": 0, "duplicates": 0}
     exec_stats = {"executed": 0, "expired": 0, "waiting": 0, "stop_loss": 0}
     if switches.scan:
@@ -304,7 +310,17 @@ def run_dryrun(target_date: str, switches: DryRunSwitches | None = None,
     report = build_report(store, target_date, scan_stats, exec_stats)
     notify_result = None
     if switches.notify:
-        notify_result = (notify_fn or send_report)(report, target_date)
+        # 重复扫描同一交易日（如周六已扫周五、周一 target 对齐回周五）：
+        # 本次无新信号、无成交、无新止损时不重复发日报，记账幂等不受影响。
+        # 零信号日无重复标记，仍会发日报（与首次零信号日报无法区分）。
+        _new = (scan_stats.get("signals", 0) + scan_stats.get("recorded", 0)
+                + scan_stats.get("vetoed", 0))
+        if (_new == 0 and scan_stats.get("duplicates", 0) > 0
+                and exec_stats.get("executed", 0) == 0
+                and exec_stats.get("stop_loss", 0) == 0):
+            notify_result = {"skipped": "duplicate_target", "date": target_date}
+        else:
+            notify_result = (notify_fn or send_report)(report, target_date)
     return {"date": target_date, "scan": scan_stats, "execute": exec_stats,
             "report": report, "notify": notify_result}
 
