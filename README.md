@@ -1,5 +1,5 @@
-git fetch tv-upstream
-git subtree pull --prefix=tv-api tv-upstream main --squash
+git fetch tickwire-upstream
+git subtree pull --prefix=TickWire tickwire-upstream main --squash
 
 git fetch vela-upstream
 git subtree pull --prefix=vela vela-upstream main --squash
