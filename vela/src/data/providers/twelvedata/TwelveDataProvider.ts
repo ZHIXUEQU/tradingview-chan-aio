@@ -366,8 +366,11 @@ export class TwelveDataProvider implements DataProvider {
                     return;
                 }
                 if (m.type === 'history' && Array.isArray(m.bars)) {
-                    const bars = m.bars.map(tvWsBarToOHLCV).filter((b) => b.time > 0);
+                    const bars = dedupeSorted(m.bars.map(tvWsBarToOHLCV).filter((b) => b.time > 0));
                     if (bars.length > 0) cur = bars[bars.length - 1]!;
+                    // Replay the server snapshot through the same reconciler as live bars.
+                    // This restores bars missed while the page was backgrounded or disconnected.
+                    for (const bar of bars) onBar(bar);
                 } else if (m.type === 'bar' && m.bar) {
                     const b = tvWsBarToOHLCV(m.bar);
                     if (!(b.time > 0)) return;
@@ -386,8 +389,16 @@ export class TwelveDataProvider implements DataProvider {
             };
         };
         open();
+        const onVisible = (): void => {
+            if (closed || typeof document === 'undefined' || document.visibilityState !== 'visible') return;
+            // Force a fresh server snapshot on tab restore; an open but throttled socket may
+            // otherwise stay connected without ever replaying the bars missed in background.
+            ws?.close();
+        };
+        if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible);
         return () => {
             closed = true;
+            if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
             if (hb != null) clearInterval(hb);
             if (ws) {
                 try {
