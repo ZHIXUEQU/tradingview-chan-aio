@@ -126,10 +126,10 @@ class WorkflowConfig:
   skip_backtest: bool = False
   notify_aggregate: str = "bystock"
 
-  dryrun_enabled: bool = True        # 总开关
-  dryrun_scan: bool = True           # 信号扫描
-  dryrun_notify: bool = True         # 日报 Discord+邮件
-  dryrun_execute: bool = True       # 虚拟成交（验证后再开）
+  dryrun_enabled: bool = True  # 总开关
+  dryrun_scan: bool = True  # 信号扫描
+  dryrun_notify: bool = True  # 日报 Discord+邮件
+  dryrun_execute: bool = True  # 虚拟成交（验证后再开）
 
 
 def normalize_bool(v) -> bool:
@@ -956,22 +956,33 @@ def run_notify_step(config: WorkflowConfig, strategy_ids: list[str]) -> dict:
 
 
 def run_dryrun_step(config: WorkflowConfig) -> dict:
-    if not getattr(config, "dryrun_enabled", False):
-        return {"skipped": True, "reason": "dryrun_enabled=False"}
-    from backtest_v2.dryrun import DryRunSwitches, run_dryrun
-    from datetime import date, timedelta
-    target = (date.today() - timedelta(days=1)).isoformat()
-    try:
-        out = run_dryrun(target, switches=DryRunSwitches(
-            scan=config.dryrun_scan,
-            notify=config.dryrun_notify,
-            execute=config.dryrun_execute))
-        return {"skipped": False, "date": target,
-                "scan": out["scan"], "execute": out["execute"],
-                "notify": out["notify"]}
-    except Exception as e:
-        logger.exception("[DRYRUN] failed: %s", e)
-        return {"skipped": False, "error": str(e)}
+  if not getattr(config, "dryrun_enabled", False):
+    return {"skipped": True, "reason": "dryrun_enabled=False"}
+  from backtest_v2.dryrun import DryRunSwitches, run_dryrun
+  from datetime import date, timedelta
+
+  target = (date.today() - timedelta(days=1)).isoformat()
+  try:
+    logger.info("[DRYRUN] start target=%s", target)
+    out = run_dryrun(
+      target,
+      switches=DryRunSwitches(
+        scan=config.dryrun_scan,
+        notify=config.dryrun_notify,
+        execute=config.dryrun_execute,
+      ),
+    )
+    logger.info("[DRYRUN] done target=%s result=%s", target, out)
+    return {
+      "skipped": False,
+      "date": target,
+      "scan": out["scan"],
+      "execute": out["execute"],
+      "notify": out["notify"],
+    }
+  except Exception as e:
+    logger.exception("[DRYRUN] failed target=%s", target)
+    return {"skipped": False, "error": str(e)}
 
 
 def run_daily_workflow(config: WorkflowConfig) -> dict:
@@ -1047,7 +1058,6 @@ def run_daily_workflow(config: WorkflowConfig) -> dict:
       notify_result = run_notify_step(config, requested_strategies)
 
       generate_queue_step(config)
-
 
   dryrun_result = run_dryrun_step(config)
 
@@ -1385,4 +1395,3 @@ def main() -> None:
 
 if __name__ == "__main__":
   main()
-
