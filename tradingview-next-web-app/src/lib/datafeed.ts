@@ -3,13 +3,13 @@ import { parseTimeToUnixMs } from "./offline-utils";
 import { fetchChanAnalyze } from "./chan-api";
 import { fetchTvHistory, subscribeTvBars, unsubscribeTvBars } from "./tv-ws-feed";
 
-// Only 3m uses the approximate real-time TV WebSocket feed.
 export const SUPPORTED_RESOLUTIONS = ["1", "3", "5", "15", "30", "60", "120", "240", "1D"] as const;
 
 export type SupportedResolution = (typeof SUPPORTED_RESOLUTIONS)[number];
 
-// Keep the TV WebSocket feed limited to 3m; all other intervals use Chan API data.
-export const TV_FEED_RESOLUTIONS = ["3"] as const satisfies readonly SupportedResolution[];
+// tvrt supplies approximate live bars for every chart resolution. The separate
+// realtime Chan backend is still restricted to 3m in TradingViewChart.
+export const TV_FEED_RESOLUTIONS = SUPPORTED_RESOLUTIONS;
 
 export type TvFeedResolution = (typeof TV_FEED_RESOLUTIONS)[number];
 
