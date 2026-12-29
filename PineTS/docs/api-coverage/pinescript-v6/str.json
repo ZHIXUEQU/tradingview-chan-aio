@@ -1,0 +1,30 @@
+{
+    "Query": {
+        "str.contains()": true,
+        "str.endswith()": true,
+        "str.length()": true,
+        "str.match()": true,
+        "str.pos()": true,
+        "str.startswith()": true
+    },
+    "Formatting": {
+        "str.format()": true,
+        "str.format_time()": true
+    },
+    "Transformation": {
+        "str.lower()": true,
+        "str.repeat()": true,
+        "str.replace()": true,
+        "str.replace_all()": true,
+        "str.trim()": true,
+        "str.upper()": true
+    },
+    "Parsing": {
+        "str.split()": false,
+        "str.substring()": false
+    },
+    "Conversion": {
+        "str.tonumber()": true,
+        "str.tostring()": true
+    }
+}
