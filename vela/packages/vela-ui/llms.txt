@@ -1,4 +1,4 @@
-# @luxalgo/vela-ui 0.4.7
+# @luxalgo/vela-ui 0.4.8
 
 > The component kit of Vela: one file per component, Zag state machines for behavior, CSS in
 > cascade layers over design tokens, and one typed theme config.
