@@ -1,0 +1,102 @@
+# Publishes @luxalgo/vela-pinets when a version tag is pushed: first to npmjs, the
+# package's public home, then a mirror to GitHub Packages.
+#
+# npmjs: npm trusted publishing (OIDC). No npm token exists anywhere; npm accepts the
+# publish only from this repository, this workflow and the `npm` environment, whose
+# protection rules decide who approves a release. Provenance is attached, so the package
+# page shows the commit it was built from.
+#
+# GitHub Packages: a mirror for the org's PRIVATE consumers. npm maps registries per
+# SCOPE, not per package, and @luxalgo/vela-pro lives on GitHub Packages, so any project
+# consuming vela-pro must resolve the WHOLE @luxalgo scope there, vela-pinets included.
+# GITHUB_TOKEN publishes; the package inherits the repository's visibility.
+name: publish
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  npmjs:
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          registry-url: https://registry.npmjs.org
+
+      # Trusted publishing needs npm 11.5.1 or newer.
+      - run: npm install -g npm@^11.5.1
+
+      - name: Tag must match package.json version
+        run: |
+          pkg="v$(node -p "require('./package.json').version")"
+          [ "$pkg" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME != $pkg"; exit 1; }
+
+      - run: npm ci
+
+      - name: Gate
+        run: |
+          npm run typecheck
+          npm run lint
+          npm test
+
+      - run: npm run build
+
+      - name: Publish @luxalgo/vela-pinets
+        run: |
+          v="$(node -p "require('./package.json').version")"
+          if npm view "@luxalgo/vela-pinets@$v" version >/dev/null 2>&1; then
+            echo "@luxalgo/vela-pinets@$v is already on npmjs"
+          else
+            npm publish --access public --provenance
+          fi
+
+  mirror-github-packages:
+    needs: npmjs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # NO registry-url here: installs come from the default npmjs registry, exactly
+      # as the lockfile pins them. Only the publish below targets GitHub Packages.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      # A tag that does not match package.json would mirror a version under the
+      # wrong name — refuse it.
+      - name: Tag must match package.json version
+        run: |
+          pkg="v$(node -p "require('./package.json').version")"
+          [ "$pkg" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME != $pkg"; exit 1; }
+
+      - run: npm ci
+
+      - name: Gate
+        run: |
+          npm run typecheck
+          npm run lint
+          npm test
+
+      # Explicit build: the tarball must ship a dist built from this exact tag,
+      # whatever the local publish flow did.
+      - run: npm run build
+
+      - name: Auth npm.pkg.github.com (publish only — installs never touch it)
+        run: echo "//npm.pkg.github.com/:_authToken=\${NODE_AUTH_TOKEN}" >> "$HOME/.npmrc"
+
+      - run: npm publish --registry=https://npm.pkg.github.com
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

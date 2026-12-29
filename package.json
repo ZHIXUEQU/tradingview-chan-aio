@@ -1,0 +1,63 @@
+{
+  "name": "@luxalgo/vela-pinets",
+  "version": "0.3.8",
+  "description": "Run Pine Script® indicators and strategies on Vela's open-source core: the PineTS engine addon by LuxAlgo, in-process or in a Web Worker, through Vela's public ScriptingEngine port.",
+  "license": "AGPL-3.0-only",
+  "author": "LuxAlgo",
+  "repository": "https://github.com/LuxAlgo/Vela-pinets",
+  "homepage": "https://velacharts.dev/pine-script/",
+  "keywords": [
+    "pine-script",
+    "pinets",
+    "vela",
+    "charting",
+    "indicators",
+    "luxalgo"
+  ],
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
+    },
+    "./klines": {
+      "types": "./dist/klines.d.ts",
+      "import": "./dist/klines.js",
+      "require": "./dist/klines.cjs"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "lint": "eslint .",
+    "playground": "vite"
+  },
+  "peerDependencies": {
+    "@luxalgo/vela": "^0.7.7 || ^0.8.0 || ^0.9.0 || ^0.10.0 || ^0.11.0",
+    "pinets": ">=0.13.0"
+  },
+  "devDependencies": {
+    "@luxalgo/vela": "^0.11.0",
+    "@types/node": "^26.1.1",
+    "esbuild": "^0.28.0",
+    "eslint": "^9.0.0",
+    "pinets": "^0.13.2",
+    "tsup": "^8.0.0",
+    "typescript": "~5.9.3",
+    "typescript-eslint": "^8.0.0",
+    "vite": "^8.1.5",
+    "vitest": "^4.1.0"
+  }
+}
