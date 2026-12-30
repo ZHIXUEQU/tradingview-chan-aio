@@ -124,6 +124,44 @@ fn default_resolution() -> String {
     "3".to_string()
 }
 
+fn resolution_config(resolution: &str) -> Option<(&'static str, i64)> {
+    match resolution.trim().to_ascii_lowercase().as_str() {
+        "1" | "1m" | "1min" | "1minute" => Some(("1m", 60_000)),
+        "3" | "3m" | "3min" | "3minutes" => Some(("3m", 180_000)),
+        "5" | "5m" | "5min" | "5minutes" => Some(("5m", 300_000)),
+        "15" | "15m" | "15min" | "15minutes" => Some(("15m", 900_000)),
+        "30" | "30m" | "30min" | "30minutes" => Some(("30m", 1_800_000)),
+        "60" | "1h" | "1hour" => Some(("1h", 3_600_000)),
+        "120" | "2h" | "2hour" => Some(("2h", 7_200_000)),
+        "240" | "4h" | "4hour" => Some(("4h", 14_400_000)),
+        "1d" | "d" | "1day" => Some(("1d", 86_400_000)),
+        _ => None,
+    }
+}
+
+fn canonical_resolution(resolution: &str) -> Option<&'static str> {
+    match resolution_config(resolution)?.0 {
+        "1m" => Some("1"), "3m" => Some("3"), "5m" => Some("5"),
+        "15m" => Some("15"), "30m" => Some("30"), "1h" => Some("60"),
+        "2h" => Some("120"), "4h" => Some("240"), "1d" => Some("1D"), _ => None,
+    }
+}
+
+fn analyze_level(resolution: &str) -> Option<&'static str> {
+    match resolution_config(resolution)?.0 {
+        "1m" => Some("1m"),
+        "3m" => Some("3m"),
+        "5m" => Some("5m"),
+        "15m" => Some("15m"),
+        "30m" => Some("30m"),
+        "1h" => Some("1h"),
+        "2h" => Some("2h"),
+        "4h" => Some("4h"),
+        "1d" => Some("1d"),
+        _ => None,
+    }
+}
+
 /// 与离线 `/api/chan/analyze` 的 `data` 结构保持一致，
 /// 前端可以直接复用同一套 `drawChanTheory` 绘制逻辑。
 #[derive(Serialize)]
@@ -248,6 +286,7 @@ enum Cmd {
     Subscribe {
         id: u64,
         symbol: String,
+        resolution: String,
         sink: mpsc::UnboundedSender<String>,
     },
     Unsubscribe {
@@ -258,8 +297,8 @@ enum Cmd {
         price: f64,
         ts_ms: i64,
     },
-    /// Complete 3m bar update from the TradingView bridge.
-    TvBar { symbol: String, bar: Bar },
+    /// Complete bar update from the TradingView bridge.
+    TvBar { symbol: String, resolution: String, bar: Bar },
     /// TwelveData WS reconnected; reconcile every active symbol as before.
     Resync,
     /// TradingView reported a reset for these specific symbols.
@@ -269,6 +308,8 @@ enum Cmd {
 enum SubCmd {
     Add(String),
     Remove(String),
+    AddResolution { symbol: String, resolution: String },
+    RemoveResolution { symbol: String, resolution: String },
 }
 
 // >>> ws-slots-begin (单元测试通过 include! 抽取这一段，保持标记不变)
@@ -354,9 +395,11 @@ struct Config {
     idle_unsubscribe_ms: i64,
 }
 
-/// 单个 symbol 的实时引擎状态。
+/// 单个 symbol / resolution 的实时引擎状态。
 struct SymbolState {
     symbol: String,
+    resolution: String,
+    bar_ms: i64,
     engine: ChanEngine,
     freq: CFreq,
     /// 已确认的 bar（按时间升序），索引与引擎 `klu.idx` 一一对应。
@@ -365,6 +408,8 @@ struct SymbolState {
     window: Option<FormingWindow>,
     version: u64,
     subscribers: BTreeMap<u64, mpsc::UnboundedSender<String>>,
+    /// Only fixed-watchlist states are eligible for the analyzer push.
+    analyzer_enabled: bool,
     /// 已收盘但前面存在缺口、等待 REST 补洞的窗口（按时间升序）。
     held: Vec<FormingWindow>,
     backfill_attempts: u32,
@@ -374,8 +419,10 @@ struct SymbolState {
 }
 
 impl SymbolState {
-    fn new(symbol: String, bars: Vec<Bar>) -> anyhow::Result<Self> {
-        let freq = CFreq::parse("3m")?;
+    fn new(symbol: String, resolution: &str, bars: Vec<Bar>) -> anyhow::Result<Self> {
+        let (freq_name, bar_ms) = resolution_config(resolution)
+            .ok_or_else(|| anyhow::anyhow!("unsupported realtime resolution: {resolution}"))?;
+        let freq = CFreq::parse(freq_name)?;
         let mut engine = ChanEngine::new(analyze_config());
         for bar in &bars {
             let dt = DateTime::<Utc>::from_timestamp_millis(bar.time_ms)
@@ -388,6 +435,8 @@ impl SymbolState {
         let last_bar_time = bars.last().map(|bar| bar.time_ms);
         Ok(Self {
             symbol,
+            resolution: resolution.to_string(),
+            bar_ms,
             engine,
             freq,
             bars,
@@ -395,6 +444,7 @@ impl SymbolState {
             window: None,
             version: 1,
             subscribers: BTreeMap::new(),
+            analyzer_enabled: false,
             held: Vec::new(),
             backfill_attempts: 0,
             backfill_next_try_ms: 0,
@@ -470,9 +520,10 @@ impl SymbolState {
     fn on_tv_bar(&mut self, bar: Bar) -> bool {
         if ![bar.open, bar.high, bar.low, bar.close, bar.volume].iter().all(|v| v.is_finite())
             || [bar.open, bar.high, bar.low, bar.close].iter().any(|v| *v <= 0.0)
-            || !in_rth(bar.time_ms)
+            || (self.resolution != "1D" && !in_rth(bar.time_ms))
         { return false; }
-        let start_ms = bar.time_ms - bar.time_ms.rem_euclid(BAR_MS);
+        // The TradingView bridge already labels each bar with its interval start.
+        let start_ms = bar.time_ms;
         if matches!(self.last_bar_time, Some(last) if start_ms <= last) { return false; }
         let next = FormingWindow { start_ms, open: bar.open, high: bar.high, low: bar.low, close: bar.close, volume: bar.volume };
         match self.window {
@@ -493,7 +544,7 @@ impl SymbolState {
         let Some(window) = self.window else {
             return false;
         };
-        if now_ms < window.start_ms + BAR_MS + CLOSE_GRACE_MS {
+        if now_ms < window.start_ms + self.bar_ms + CLOSE_GRACE_MS {
             return false;
         }
         self.window = None;
@@ -509,7 +560,7 @@ impl SymbolState {
             );
             return false;
         }
-        if !self.held.is_empty() || gap_before(self.last_bar_time, window.start_ms) {
+        if !self.held.is_empty() || gap_before(self.last_bar_time, window.start_ms, self.bar_ms) {
             eprintln!(
                 "[realtime] gap before {} (last={}), hold window and backfill symbol={}",
                 et_time_string(window.start_ms),
@@ -544,7 +595,7 @@ impl SymbolState {
             if matches!(self.last_bar_time, Some(last) if agg.start_ms <= last) {
                 continue;
             }
-            let end_ms = agg.start_ms + BAR_MS;
+            let end_ms = agg.start_ms + self.bar_ms;
             if end_ms + CLOSE_GRACE_MS <= now_ms {
                 let bar = Bar {
                     time_ms: agg.start_ms,
@@ -601,7 +652,7 @@ impl SymbolState {
                 self.held.remove(0);
                 continue;
             }
-            let gap = gap_before(self.last_bar_time, window.start_ms);
+            let gap = gap_before(self.last_bar_time, window.start_ms, self.bar_ms);
             if gap && !force {
                 break;
             }
@@ -618,6 +669,25 @@ impl SymbolState {
             }
         }
         released
+    }
+
+    fn apply_resolution_backfill(&mut self, bars: &[Bar], now_ms: i64) -> usize {
+        let mut ordered = bars.to_vec();
+        ordered.sort_by_key(|bar| bar.time_ms);
+        ordered.dedup_by_key(|bar| bar.time_ms);
+        let mut committed = 0;
+        for bar in ordered {
+            if bar.time_ms + self.bar_ms + CLOSE_GRACE_MS > now_ms {
+                continue;
+            }
+            if self.last_bar_time.map_or(false, |last| bar.time_ms <= last) {
+                continue;
+            }
+            if self.commit_unchecked(bar) {
+                committed += 1;
+            }
+        }
+        committed + self.release_held(false)
     }
 
     /// 直接把 bar 推入引擎（不检查缺口）。
@@ -816,14 +886,14 @@ fn is_session_minute(ms: i64, date: NaiveDate) -> bool {
 /// RTH 内窗口是连续的（09:30, 09:33 … 15:57），所以只要不是当日第一个窗口，
 /// 前一个窗口 `start_ms - BAR_MS` 就必须已经提交过。
 /// 当日第一个窗口（09:30）前面没有同日窗口，不算缺口；跨日缺失交给暖机阶段补。
-fn gap_before(last_bar_time: Option<i64>, start_ms: i64) -> bool {
+fn gap_before(last_bar_time: Option<i64>, start_ms: i64, bar_ms: i64) -> bool {
     let Some(last) = last_bar_time else {
         return false;
     };
     if et_minute_of_day(start_ms) == Some(RTH_OPEN_MINUTE) {
         return false;
     }
-    last < start_ms - BAR_MS
+    last < start_ms - bar_ms
 }
 
 fn window_to_bar(window: FormingWindow) -> Bar {
@@ -846,7 +916,7 @@ fn window_to_bar(window: FormingWindow) -> Bar {
 async fn warm_up(config: &Config, symbol: &str) -> anyhow::Result<SymbolState> {
     // 优先从数据库读取 3m 数据
     let mut bars = match connect_db(&config.database_url).await {
-        Ok(client) => match fetch_kline_from_db(&client, symbol).await {
+        Ok(client) => match fetch_kline_from_db(&client, symbol, "3").await {
             Ok(bars) => bars,
             Err(error) => {
                 eprintln!("[warmup] database fetch failed symbol={symbol}: {error:#}");
@@ -874,7 +944,7 @@ async fn warm_up(config: &Config, symbol: &str) -> anyhow::Result<SymbolState> {
         bars.last().map(|bar| et_time_string(bar.time_ms)).unwrap_or_default()
     );
 
-    let mut state = SymbolState::new(symbol.to_string(), bars)?;
+    let mut state = SymbolState::new(symbol.to_string(), "3", bars)?;
 
     // DB 是离线表（次日北京时间 8 点后才更新），盘中没有当天数据。
     // 用 REST 1m 重采样成 3m，补上 DB 最后一根之后所有已走完的窗口，
@@ -901,6 +971,22 @@ async fn warm_up(config: &Config, symbol: &str) -> anyhow::Result<SymbolState> {
     }
 
     Ok(state)
+}
+
+/// Browser-only warmup for non-3m intervals. This deliberately does not touch
+/// the pinned watchlist's existing 3m database / REST warmup path.
+async fn warm_up_browser_resolution(
+    config: &Config,
+    symbol: &str,
+    resolution: &str,
+) -> anyhow::Result<SymbolState> {
+    // Match the existing 3m warmup shape: read closed bars directly from kline,
+    // using the requested lowercase DB level and its own interval duration.
+    let client = connect_db(&config.database_url).await?;
+    let mut bars = fetch_kline_from_db(&client, symbol, resolution).await?;
+    bars.sort_by_key(|bar| bar.time_ms);
+    bars.dedup_by_key(|bar| bar.time_ms);
+    SymbolState::new(symbol.to_string(), resolution, bars)
 }
 
 /// 补洞一轮：拉 REST 1m -> 重采样 -> 提交缺口窗口 -> 释放 `held`。
@@ -933,12 +1019,41 @@ async fn backfill_cycle(config: &Config, state: &mut SymbolState, seed_forming: 
     committed + released
 }
 
+/// Reconcile a browser-only interval from the same multi-resolution analyze
+/// endpoint used to seed that interval. This path never calls the watchlist's
+/// 3m REST/tick backfill code or the analyzer push path.
+async fn backfill_browser_state(
+    config: &Config,
+    state: &mut SymbolState,
+    resolution: &str,
+) -> usize {
+    state.backfill_attempts += 1;
+    let now_ms = Utc::now().timestamp_millis();
+    match fetch_offline_bars(&config.http, &config.analyze_url, &state.symbol, resolution).await {
+        Ok(bars) => {
+            let committed = state.apply_resolution_backfill(&bars, now_ms);
+            if !state.held.is_empty() {
+                state.backfill_next_try_ms = now_ms + BACKFILL_RETRY_MS;
+            }
+            committed
+        }
+        Err(error) => {
+            eprintln!("[backfill] analyze failed symbol={} resolution={resolution}: {error:#}", state.symbol);
+            state.backfill_next_try_ms = now_ms + BACKFILL_RETRY_MS;
+            0
+        }
+    }
+}
+
 async fn fetch_offline_bars(
     http: &reqwest::Client,
     analyze_url: &str,
     symbol: &str,
+    resolution: &str,
 ) -> anyhow::Result<Vec<Bar>> {
-    let body = json!({ "code": symbol, "level": "3M" });
+    let level = analyze_level(resolution)
+        .ok_or_else(|| anyhow::anyhow!("unsupported realtime resolution: {resolution}"))?;
+    let body = json!({ "code": symbol, "level": level });
     let response = http
         .post(analyze_url)
         .json(&body)
@@ -1002,9 +1117,12 @@ async fn fetch_offline_bars(
 // 从数据库直接读取 3m K 线数据
 // ---------------------------------------------------------------------------
 
-/// 从 kline 表读取指定 symbol 的 3m 数据。
-async fn fetch_kline_from_db(client: &Client, symbol: &str) -> anyhow::Result<Vec<Bar>> {
-    println!("[warmup] fetching 3m kline from database for symbol={symbol}");
+/// 从 kline 表读取指定 symbol / resolution 的已收盘 bars。
+async fn fetch_kline_from_db(client: &Client, symbol: &str, resolution: &str) -> anyhow::Result<Vec<Bar>> {
+    let level = analyze_level(resolution)
+        .ok_or_else(|| anyhow::anyhow!("unsupported database resolution: {resolution}"))?;
+    let bar_minutes = (resolution_config(resolution).unwrap().1 / 60_000) as i32;
+    println!("[warmup] fetching {level} kline from database for symbol={symbol}");
     
     let now_et = Utc::now().with_timezone(&New_York).naive_local();
     
@@ -1016,18 +1134,23 @@ async fn fetch_kline_from_db(client: &Client, symbol: &str) -> anyhow::Result<Ve
                close::double precision, 
                volume
         FROM kline
-        WHERE code = $1 AND level = '3m'
-          AND "time" + interval '3 minutes' <= $2
+        WHERE code = $1 AND level = $2
+          AND "time" + ($3 * interval '1 minute') <= $4
         ORDER BY "time" ASC
     "#;
     
     let rows = client
-        .query_typed(SQL, &[(&symbol, Type::TEXT), (&now_et, Type::TIMESTAMP)])
+        .query_typed(SQL, &[
+            (&symbol, Type::TEXT),
+            (&level, Type::TEXT),
+            (&bar_minutes, Type::INT4),
+            (&now_et, Type::TIMESTAMP),
+        ])
         .await
-        .with_context(|| format!("failed to query kline for {symbol}"))?;
+        .with_context(|| format!("failed to query kline for {symbol} {level}"))?;
     
     let count = rows.len();
-    println!("[warmup] fetched {count} closed bars from database for symbol={symbol}");
+    println!("[warmup] fetched {count} closed {level} bars from database for symbol={symbol}");
     
     let mut bars = Vec::with_capacity(count);
     for row in rows {
@@ -1341,7 +1464,17 @@ async fn analyzer_push_worker(
 // <<< analyzer-push-end
 
 fn broadcast(state: &mut SymbolState) {
-    let payload = match serde_json::to_string(&make_result(state, "3m")) {
+    let resolution = state.resolution.clone();
+    let analyzer_enabled = state.analyzer_enabled;
+    broadcast_result(state, &resolution, analyzer_enabled);
+}
+
+fn broadcast_without_analyzer(state: &mut SymbolState, resolution: &str) {
+    broadcast_result(state, resolution, false);
+}
+
+fn broadcast_result(state: &mut SymbolState, resolution: &str, push_analyzer: bool) {
+    let payload = match serde_json::to_string(&make_result(state, resolution)) {
         Ok(payload) => payload,
         Err(error) => {
             eprintln!("[realtime] serialize failed symbol={}: {error}", state.symbol);
@@ -1359,7 +1492,9 @@ fn broadcast(state: &mut SymbolState) {
         state.subscribers.remove(&id);
     }
 
-    push_to_analyzer(&state.symbol, &payload);
+    if push_analyzer {
+        push_to_analyzer(&state.symbol, &payload);
+    }
 
     println!(
         "[realtime] pushed symbol={} version={} bars={}",
@@ -1406,17 +1541,17 @@ async fn handle_browser(socket: WebSocket, state: AppState, query: SubscribeQuer
         return;
     }
 
-    if !is_realtime_resolution(&query.resolution) {
+    let Some((_, _)) = resolution_config(&query.resolution) else {
         let (mut sender, _) = socket.split();
         let _ = sender
             .send(Message::Text(
-                error_payload("only 3m resolution is supported by the realtime API").into(),
+                error_payload("unsupported resolution for the realtime API").into(),
             ))
             .await;
         return;
-    }
+    };
 
-    let resolution = "3";
+    let resolution = normalize_resolution(&query.resolution);
     let id = NEXT_SUBSCRIBER_ID.fetch_add(1, Ordering::Relaxed);
     let (sink, mut updates) = mpsc::unbounded_channel::<String>();
 
@@ -1425,6 +1560,7 @@ async fn handle_browser(socket: WebSocket, state: AppState, query: SubscribeQuer
         .send(Cmd::Subscribe {
             id,
             symbol: symbol.clone(),
+            resolution: resolution.clone(),
             sink,
         })
         .is_err()
@@ -1552,10 +1688,11 @@ fn normalize_symbol(raw: &str) -> String {
 }
 
 fn is_realtime_resolution(resolution: &str) -> bool {
-    matches!(
-        resolution.trim().to_ascii_lowercase().as_str(),
-        "3" | "3m" | "3min" | "3minutes"
-    )
+    resolution_config(resolution).is_some()
+}
+
+fn normalize_resolution(resolution: &str) -> String {
+    canonical_resolution(resolution).unwrap_or(resolution).to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -1769,6 +1906,7 @@ async fn pin_symbol(
         let created = !symbols.contains_key(symbol);
         if created { symbols.insert(symbol.to_string(), warm_up(config, symbol).await?); }
         if let Some(state) = symbols.get_mut(symbol) {
+            state.analyzer_enabled = true;
             // Keep the pinned subscriber alive while discarding its broadcasts.
             let (sink, mut receiver) = mpsc::unbounded_channel::<String>();
             tokio::spawn(async move { while receiver.recv().await.is_some() {} });
@@ -1808,6 +1946,7 @@ async fn pin_symbol(
         }
     }
     if let Some(state) = symbols.get_mut(symbol) {
+        state.analyzer_enabled = true;
         // 占位订阅者：接收端一直在，只是把收到的内容丢掉；这样 broadcast 不会把它当成断开的订阅者清掉。
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         tokio::spawn(async move { while rx.recv().await.is_some() {} });
@@ -1829,6 +1968,7 @@ async fn rewarm_pinned(config: &Config, symbols: &mut HashMap<String, SymbolStat
             Ok(mut fresh) => {
                 if let Some(old) = symbols.remove(symbol) {
                     fresh.subscribers = old.subscribers;
+                    fresh.analyzer_enabled = old.analyzer_enabled;
                 }
                 fresh.idle_since_ms = None;
                 symbols.insert(symbol.clone(), fresh);
@@ -1852,7 +1992,10 @@ async fn actor_main(
     config: Arc<Config>,
 ) {
     let mut symbols: HashMap<String, SymbolState> = HashMap::new();
+    // Browser-only non-3m states are isolated from pinned watchlist states.
+    let mut browser_states: HashMap<(String, String), SymbolState> = HashMap::new();
     let mut subscriber_symbol: HashMap<u64, String> = HashMap::new();
+    let mut browser_subscriber_key: HashMap<u64, (String, String)> = HashMap::new();
     let mut ws_slots = WsSlots::new(config.max_ws_symbols);
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -1885,7 +2028,33 @@ async fn actor_main(
             command = cmd_rx.recv() => {
                 let Some(command) = command else { break };
                 match command {
-                    Cmd::Subscribe { id, symbol, sink } => {
+                    Cmd::Subscribe { id, symbol, resolution, sink } => {
+                        if resolution != "3" {
+                            let key = (symbol.clone(), resolution.clone());
+                            if !browser_states.contains_key(&key) {
+                                match warm_up_browser_resolution(&config, &symbol, &resolution).await {
+                                    Ok(state) => { browser_states.insert(key.clone(), state); }
+                                    Err(error) => {
+                                        eprintln!("[realtime] browser warmup failed symbol={symbol} resolution={resolution}: {error:#}");
+                                        let _ = sink.send(error_payload(&format!("warmup failed: {error:#}")));
+                                        continue;
+                                    }
+                                }
+                            }
+                            if let Some(state) = browser_states.get_mut(&key) {
+                                let first_subscriber = state.subscribers.is_empty();
+                                state.subscribers.insert(id, sink.clone());
+                                state.idle_since_ms = None;
+                                browser_subscriber_key.insert(id, key.clone());
+                                if first_subscriber {
+                                    let _ = sub_tx.send(SubCmd::AddResolution { symbol: symbol.clone(), resolution: resolution.clone() });
+                                }
+                                if let Ok(payload) = serde_json::to_string(&make_result(state, &resolution)) {
+                                    let _ = sink.send(payload);
+                                }
+                            }
+                            continue;
+                        }
                         if !symbols.contains_key(&symbol) {
                             match warm_up(&config, &symbol).await {
                                 Ok(state) => {
@@ -1947,6 +2116,17 @@ async fn actor_main(
                         );
                     }
                     Cmd::Unsubscribe { id } => {
+                        if let Some((symbol, resolution)) = browser_subscriber_key.remove(&id) {
+                            let key = (symbol.clone(), resolution.clone());
+                            if let Some(state) = browser_states.get_mut(&key) {
+                                state.subscribers.remove(&id);
+                                if state.subscribers.is_empty() {
+                                    state.idle_since_ms = Some(Utc::now().timestamp_millis());
+                                    let _ = sub_tx.send(SubCmd::RemoveResolution { symbol, resolution });
+                                }
+                            }
+                            continue;
+                        }
                         if let Some(symbol) = subscriber_symbol.remove(&id) {
                             if let Some(state) = symbols.get_mut(&symbol) {
                                 state.subscribers.remove(&id);
@@ -1979,13 +2159,18 @@ async fn actor_main(
                             }
                         }
                     }
-                    Cmd::TvBar { symbol, bar } => {
-                        if let Some(state) = symbols.get_mut(&symbol) {
+                    Cmd::TvBar { symbol, resolution, bar } => {
+                        if resolution == "3" {
+                          if let Some(state) = symbols.get_mut(&symbol) {
                             let mut changed = state.on_tv_bar(bar);
                             if state.needs_backfill(Utc::now().timestamp_millis()) {
                                 changed |= backfill_cycle(&config, state, false).await > 0;
                             }
                             if changed { broadcast(state); }
+                          }
+                        } else if let Some(state) = browser_states.get_mut(&(symbol.clone(), resolution.clone())) {
+                            let changed = state.on_tv_bar(bar);
+                            if changed { broadcast_without_analyzer(state, &resolution); }
                         }
                     }
                     Cmd::Resync => {
@@ -1998,12 +2183,19 @@ async fn actor_main(
                         }
                     }
                     Cmd::TvResync(symbols_to_sync) => {
-                        for symbol in symbols_to_sync {
-                            if let Some(state) = symbols.get_mut(&symbol) {
+                        for symbol in &symbols_to_sync {
+                            if let Some(state) = symbols.get_mut(symbol) {
                                 state.backfill_attempts = 0;
                                 if backfill_cycle(&config, state, true).await > 0 {
                                     broadcast(state);
                                 }
+                            }
+                        }
+                        for ((symbol, resolution), state) in browser_states.iter_mut() {
+                            if symbols_to_sync.iter().any(|item| item == symbol) {
+                                // TV WS history is replayed after reconnect; the state rejects duplicates.
+                                state.backfill_attempts = 0;
+                                let _ = resolution;
                             }
                         }
                     }
@@ -2023,6 +2215,20 @@ async fn actor_main(
                     if changed {
                         broadcast(state);
                     }
+                }
+                for ((symbol, resolution), state) in browser_states.iter_mut() {
+                    if state.needs_backfill(now_ms) {
+                        let changed = backfill_browser_state(&config, state, resolution).await > 0;
+                        if changed { broadcast_without_analyzer(state, resolution); }
+                    }
+                    let _ = symbol;
+                }
+                let expired_browser: Vec<(String, String)> = browser_states.iter()
+                    .filter(|(_, state)| idle_expired(state.idle_since_ms, state.subscribers.len(), now_ms, config.idle_unsubscribe_ms))
+                    .map(|(key, _)| key.clone()).collect();
+                for (symbol, resolution) in expired_browser {
+                    let _ = sub_tx.send(SubCmd::RemoveResolution { symbol: symbol.clone(), resolution: resolution.clone() });
+                    browser_states.remove(&(symbol, resolution));
                 }
                 // 空闲超时：最后一个浏览器离开超过 REALTIME_IDLE_MINUTES 后，取消订阅并释放状态。
                 let expired: Vec<String> = symbols
@@ -2164,6 +2370,10 @@ async fn twelvedata_supervisor(
                             send_unsubscribe(&mut sink, &symbol).await;
                         }
                     }
+                    Some(SubCmd::AddResolution { .. }) | Some(SubCmd::RemoveResolution { .. }) => {
+                        // The legacy TwelveData path only emits 3m ticks. Non-3m
+                        // browser subscriptions are served by the TradingView WS path.
+                    }
                     None => return,
                 },
                 message = stream.next() => match message {
@@ -2250,7 +2460,7 @@ async fn tv_ws_supervisor(
     cmd_tx: mpsc::UnboundedSender<Cmd>,
     mut sub_rx: mpsc::UnboundedReceiver<SubCmd>,
 ) {
-    let mut desired = BTreeSet::<String>::new();
+    let mut desired = BTreeSet::<(String, String)>::new();
     let mut backoff = 1u64;
     let target_tls_config = if target_ip.is_some() {
         let mut roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -2308,8 +2518,10 @@ async fn tv_ws_supervisor(
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
                     command = sub_rx.recv() => match command {
-                        Some(SubCmd::Add(symbol)) => { desired.insert(symbol); }
-                        Some(SubCmd::Remove(symbol)) => { desired.remove(&symbol); }
+                        Some(SubCmd::Add(symbol)) => { desired.insert((symbol, "3".to_string())); }
+                        Some(SubCmd::Remove(symbol)) => { desired.remove(&(symbol, "3".to_string())); }
+                        Some(SubCmd::AddResolution { symbol, resolution }) => { desired.insert((symbol, resolution)); }
+                        Some(SubCmd::RemoveResolution { symbol, resolution }) => { desired.remove(&(symbol, resolution)); }
                         None => return,
                     }
                 }
@@ -2319,34 +2531,46 @@ async fn tv_ws_supervisor(
         };
         eprintln!("[tv-ws] connected");
         backoff = 1;
-        let _ = cmd_tx.send(Cmd::TvResync(desired.iter().cloned().collect()));
+        let resync_symbols: Vec<String> = desired.iter().filter(|(_, resolution)| resolution == "3").map(|(symbol, _)| symbol.clone()).collect();
+        let _ = cmd_tx.send(Cmd::TvResync(resync_symbols));
         let (mut sink, mut stream) = socket.split();
-        let mut subscribed = BTreeSet::<String>::new();
-        let mut last_resync_ms = BTreeMap::<String, i64>::new();
+        let mut subscribed = BTreeSet::<(String, String)>::new();
+        let mut last_resync_ms = BTreeMap::<(String, String), i64>::new();
         let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         heartbeat.tick().await;
-        for symbol in &desired {
-            let msg = json!({"action":"subscribe","symbol":symbol,"resolution":"3","count":2000});
-            if sink.send(ClientMessage::Text(msg.to_string().into())).await.is_ok() { subscribed.insert(symbol.clone()); }
+        for (symbol, resolution) in &desired {
+            let msg = json!({"action":"subscribe","symbol":symbol,"resolution":resolution,"count":2000});
+            if sink.send(ClientMessage::Text(msg.to_string().into())).await.is_ok() { subscribed.insert((symbol.clone(), resolution.clone())); }
         }
         let mut failed = false;
         loop {
             tokio::select! {
                 command = sub_rx.recv() => match command {
-                    Some(SubCmd::Add(symbol)) => {
-                        desired.insert(symbol.clone());
-                        if subscribed.insert(symbol.clone()) {
-                            let msg = json!({"action":"subscribe","symbol":symbol,"resolution":"3","count":2000});
+                    Some(command @ SubCmd::Add(_)) | Some(command @ SubCmd::AddResolution { .. }) => {
+                        let (symbol, resolution) = match command {
+                            SubCmd::Add(symbol) => (symbol, "3".to_string()),
+                            SubCmd::AddResolution { symbol, resolution } => (symbol, resolution),
+                            _ => unreachable!(),
+                        };
+                        let key = (symbol.clone(), resolution.clone());
+                        desired.insert(key.clone());
+                        if subscribed.insert(key) {
+                            let msg = json!({"action":"subscribe","symbol":symbol,"resolution":resolution,"count":2000});
                             if let Err(error) = sink.send(ClientMessage::Text(msg.to_string().into())).await {
                                 eprintln!("[tv-ws] subscribe send failed: {error}"); failed = true; break;
                             }
                         }
                     }
-                    Some(SubCmd::Remove(symbol)) => {
-                        desired.remove(&symbol);
-                        subscribed.remove(&symbol);
-                        let msg = json!({"action":"unsubscribe","symbol":symbol,"resolution":"3"});
+                    Some(command @ SubCmd::Remove(_)) | Some(command @ SubCmd::RemoveResolution { .. }) => {
+                        let (symbol, resolution) = match command {
+                            SubCmd::Remove(symbol) => (symbol, "3".to_string()),
+                            SubCmd::RemoveResolution { symbol, resolution } => (symbol, resolution),
+                            _ => unreachable!(),
+                        };
+                        desired.remove(&(symbol.clone(), resolution.clone()));
+                        subscribed.remove(&(symbol.clone(), resolution.clone()));
+                        let msg = json!({"action":"unsubscribe","symbol":symbol,"resolution":resolution});
                         let _ = sink.send(ClientMessage::Text(msg.to_string().into())).await;
                     }
                     None => return,
@@ -2357,11 +2581,12 @@ async fn tv_ws_supervisor(
                         match msg.get("type").and_then(Value::as_str) {
                             Some("history") => {
                                 let Some(symbol) = msg.get("symbol").and_then(Value::as_str).map(normalize_symbol) else { continue };
+                                let resolution = msg.get("resolution").and_then(Value::as_str).map(normalize_resolution).unwrap_or_else(|| "3".to_string());
                                 let Some(rows) = msg.get("bars").and_then(Value::as_array) else { continue };
                                 for row in rows {
                                     let Some(time) = row.get("time").and_then(Value::as_i64) else { continue };
                                     let (Some(open), Some(high), Some(low), Some(close)) = (json_f64(row.get("open")), json_f64(row.get("high")), json_f64(row.get("low")), json_f64(row.get("close"))) else { continue };
-                                    let _ = cmd_tx.send(Cmd::TvBar { symbol: symbol.clone(), bar: Bar {
+                                    let _ = cmd_tx.send(Cmd::TvBar { symbol: symbol.clone(), resolution: resolution.clone(), bar: Bar {
                                         time_ms: time,
                                         open, high, low, close,
                                         volume: json_f64(row.get("volume")).unwrap_or(0.0),
@@ -2370,26 +2595,26 @@ async fn tv_ws_supervisor(
                             }
                             Some("bar") => {
                                 let Some(symbol) = msg.get("symbol").and_then(Value::as_str).map(normalize_symbol) else { continue };
+                                let resolution = msg.get("resolution").and_then(Value::as_str).map(normalize_resolution).unwrap_or_else(|| "3".to_string());
                                 let Some(row) = msg.get("bar") else { continue };
                                 let Some(time_ms) = row.get("time").and_then(Value::as_i64) else { continue };
                                 let (Some(open), Some(high), Some(low), Some(close)) = (json_f64(row.get("open")), json_f64(row.get("high")), json_f64(row.get("low")), json_f64(row.get("close"))) else { continue };
                                 let bar = Bar { time_ms, open, high, low, close, volume: json_f64(row.get("volume")).unwrap_or(0.0) };
-                                let _ = cmd_tx.send(Cmd::TvBar { symbol, bar });
+                                let _ = cmd_tx.send(Cmd::TvBar { symbol, resolution, bar });
                             }
                             Some("status") if msg.get("status").and_then(Value::as_str) == Some("reconnecting") => {
                                 let symbol = msg.get("symbol").and_then(Value::as_str).map(normalize_symbol);
+                                let resolution = msg.get("resolution").and_then(Value::as_str).map(normalize_resolution).unwrap_or_else(|| "3".to_string());
                                 let now_ms = Utc::now().timestamp_millis();
                                 if let Some(symbol) = symbol {
-                                    let should_sync = last_resync_ms.get(&symbol).map_or(true, |last| now_ms - last >= 60_000);
+                                    let key = (symbol.clone(), resolution);
+                                    let should_sync = last_resync_ms.get(&key).map_or(true, |last| now_ms - last >= 60_000);
                                     if should_sync {
-                                        last_resync_ms.insert(symbol.clone(), now_ms);
+                                        last_resync_ms.insert(key, now_ms);
                                         let _ = cmd_tx.send(Cmd::TvResync(vec![symbol]));
                                     }
                                 } else {
-                                    let symbols: Vec<String> = desired.iter().filter(|symbol| {
-                                        last_resync_ms.get(*symbol).map_or(true, |last| now_ms - last >= 60_000)
-                                    }).cloned().collect();
-                                    for symbol in &symbols { last_resync_ms.insert(symbol.clone(), now_ms); }
+                                    let symbols: Vec<String> = desired.iter().map(|(symbol, _)| symbol.clone()).collect();
                                     if !symbols.is_empty() { let _ = cmd_tx.send(Cmd::TvResync(symbols)); }
                                 }
                             }
@@ -2444,6 +2669,7 @@ async fn tv_ws_router(
     while let Some(command) = sub_rx.recv().await {
         let symbol = match &command {
             SubCmd::Add(symbol) | SubCmd::Remove(symbol) => symbol,
+            SubCmd::AddResolution { symbol, .. } | SubCmd::RemoveResolution { symbol, .. } => symbol,
         };
         let key = routes.get(symbol).cloned().unwrap_or_default();
         if let Some(sender) = senders.get(&key) {

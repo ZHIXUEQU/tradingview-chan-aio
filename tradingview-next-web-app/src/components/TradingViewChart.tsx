@@ -416,8 +416,7 @@ export default function TradingViewChart({
         }
 
         function ensureChanRealtime(ticker: string, res: string): void {
-          // The realtime backend currently only serves 3m.
-          if (res !== "3") {
+          if (!isChanSupportedResolution(res)) {
             stopChanRealtime();
             return;
           }
