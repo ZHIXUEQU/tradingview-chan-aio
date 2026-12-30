@@ -893,6 +893,10 @@ fn gap_before(last_bar_time: Option<i64>, start_ms: i64, bar_ms: i64) -> bool {
     if et_minute_of_day(start_ms) == Some(RTH_OPEN_MINUTE) {
         return false;
     }
+    // 日线是交易日序列，周末/假期不是缺口，不能按自然日间隔判 gap。
+    if bar_ms >= 86_400_000 {
+        return false;
+    }
     last < start_ms - bar_ms
 }
 
@@ -1029,20 +1033,23 @@ async fn backfill_browser_state(
 ) -> usize {
     state.backfill_attempts += 1;
     let now_ms = Utc::now().timestamp_millis();
-    match fetch_offline_bars(&config.http, &config.analyze_url, &state.symbol, resolution).await {
-        Ok(bars) => {
-            let committed = state.apply_resolution_backfill(&bars, now_ms);
-            if !state.held.is_empty() {
-                state.backfill_next_try_ms = now_ms + BACKFILL_RETRY_MS;
-            }
-            committed
-        }
+    let committed = match fetch_offline_bars(&config.http, &config.analyze_url, &state.symbol, resolution).await {
+        Ok(bars) => state.apply_resolution_backfill(&bars, now_ms),
         Err(error) => {
             eprintln!("[backfill] analyze failed symbol={} resolution={resolution}: {error:#}", state.symbol);
-            state.backfill_next_try_ms = now_ms + BACKFILL_RETRY_MS;
             0
         }
+    };
+    // 与 3m 的 backfill_cycle 一致：重试耗尽后强制放行 held，
+    // 补不上的缺口最多卡约一分钟，不永久冻结、也不一直刷 analyze。
+    let force = state.backfill_attempts >= MAX_BACKFILL_ATTEMPTS;
+    let released = state.release_held(force);
+    if state.held.is_empty() {
+        state.backfill_attempts = 0;
+    } else {
+        state.backfill_next_try_ms = now_ms + BACKFILL_RETRY_MS;
     }
+    committed + released
 }
 
 async fn fetch_offline_bars(
