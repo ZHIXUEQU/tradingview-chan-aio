@@ -1471,9 +1471,10 @@ async fn analyzer_push_worker(
 // <<< analyzer-push-end
 
 fn broadcast(state: &mut SymbolState) {
-    let resolution = state.resolution.clone();
     let analyzer_enabled = state.analyzer_enabled;
-    broadcast_result(state, &resolution, analyzer_enabled);
+    // 8005 按 payload 的 resolution 判 level，只认 "3m"；传 "3" 会被静默 ignored。
+    // 旧版 broadcast 写死 make_result(state, "3m")，这里恢复旧契约。
+    broadcast_result(state, "3m", analyzer_enabled);
 }
 
 fn broadcast_without_analyzer(state: &mut SymbolState, resolution: &str) {
