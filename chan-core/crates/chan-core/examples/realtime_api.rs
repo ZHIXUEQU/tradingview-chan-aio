@@ -1695,10 +1695,6 @@ fn normalize_symbol(raw: &str) -> String {
     bare.split('.').next().unwrap_or(bare).to_string()
 }
 
-fn is_realtime_resolution(resolution: &str) -> bool {
-    resolution_config(resolution).is_some()
-}
-
 fn normalize_resolution(resolution: &str) -> String {
     canonical_resolution(resolution).unwrap_or(resolution).to_string()
 }

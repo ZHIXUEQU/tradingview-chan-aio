@@ -71,7 +71,7 @@ const cfg = {
   tvSignature: process.env.TV_SIGNATURE || '',
 };
 
-// 目前只开放 3 分钟；以后要加周期，只需在这里加一项
+// 支持的周期；以后要加周期，只需在这里加一项
 const SUPPORTED_RESOLUTIONS = new Set(['1', '3', '5', '15', '30',
   '60', '120', '240', 'D', '1D', 'W', 'M']);
 
