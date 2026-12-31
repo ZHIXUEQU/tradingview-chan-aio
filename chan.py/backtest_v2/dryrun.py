@@ -233,8 +233,11 @@ def build_report(store, target_date: str, scan_stats: dict, exec_stats: dict) ->
     if signals:
         lines.append("— 信号 —")
         for s in signals:
+            ct = s.get("confirm_time")
+            ct_str = ct.strftime("%H:%M") if hasattr(ct, "strftime") else str(ct or "")[11:16]
             lines.append(f"{s['code']} {s['timeframe']} {s['direction']} "
                          f"{s['status']} {s.get('reason') or ''}"
+                         f"{' ' + ct_str if ct_str else ''}"
                          f"{' 否决:' + s['veto_reason'] if s.get('veto_reason') else ''}")
     if trades:
         lines.append("— 成交 —")
