@@ -3,7 +3,9 @@
 
 规则与回测脚本 run_variants6.py / run_variants7.py 口径一致：
 - 入场：底分型虚笔（向上笔 candidate 首次出现）推迟 1 根 K 线、
-  该根收盘前未失效（invalid_idx > candidate+1 或未失效），且收盘 > MA60；
+  该根收盘前未失效（invalid_idx > candidate+1 或未失效），触发根收盘
+  > MA60 且 > 黄梯子下边缘（2027-01-01 晚加黄下沿过滤：入场时已在
+  黄下沿下方会同日触发破黄离场、从未真正持有）；
 - F2 否决：入场价贴近中枢上沿压力未突破（quality 否决
   near_zg_pressure_unconfirmed_breakout）→ 跳过本次入场，本段持仓
   周期内不再入场，等离场信号后恢复（同回测 apply_f2）；
@@ -139,6 +141,9 @@ def run_m_ma60(code, timeframe, df, events=None):
         prev_below_blue = below_blue
         if i in buy_trig:
             if not (pd.notna(r["ma60"]) and close > float(r["ma60"])):
+                continue
+            if not (pd.notna(r["yellow_lower"])
+                    and close > float(r["yellow_lower"])):
                 continue
             e = buy_trig[i]
             a = e.anchor_idx if e.anchor_idx is not None else i
