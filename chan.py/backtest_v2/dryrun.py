@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""期三 dry-run：冻结规则 B+F2（v8 梯子主体 + 中枢上沿压力否决）。
+"""dry-run：M_ma60 规则（2027-01-01 定版，替代 B+F2）。
+
+- 入场：底分型虚笔+推迟1根未破坏且收盘>MA60，F2 中枢上沿否决保留；
+  离场：收盘跌破黄梯子下边缘，虚笔破坏止损保留；
+  向下笔确认/破蓝梯子下方/神奇九转7-9 只记录预警不离场。
 
 - 周期：2H 执行，1H 只记录不执行；15 只默认名单；每只 10 股一仓位。
 - 时序（北京时间早上调度最后一步）：扫描上一美股交易日确认的信号落表，
@@ -24,9 +28,13 @@ import pandas as pd
 from .broker import normalize_bars
 from .config import DEFAULT_SYMBOLS, BacktestConfig
 from .dryrun_store import MemoryStore, PgStore
-from .strategy_f import run_group_f
+from .strategy_b_v8 import prepare_indicators
+from .strategy_m import run_m_ma60
 
 EXEC_TIMEFRAME = "2H"
+# M_ma60 新规则信号 reason 白名单；不在名单内的 pending 为旧规则信号
+M_MA60_REASONS = {"virtual_up_delay1", "exit_below_yellow_lower",
+                  "exit_virtual_bi_broken_stop"}
 RECORD_TIMEFRAMES = ["2H", "1H"]
 
 
@@ -47,20 +55,20 @@ def _f2_config() -> BacktestConfig:
 
 def scan_signals(store, bars_by_key: dict, target_date: str,
                  cfg: BacktestConfig | None = None) -> dict:
-    """扫描 target_date（美股交易日）确认的 B+F2 信号与 F2 否决，落 signal_log。
+    """扫描 target_date（美股交易日）确认的 M_ma60 信号/预警/否决，落 signal_log。
 
     bars_by_key: {(code, timeframe): df}，df 含 time/open/high/low/close。
-    2H 信号 status=pending 待执行；1H status=recorded 只记录；否决 status=vetoed。
+    2H 信号 status=pending 待执行；1H status=recorded 只记录；
+    预警 status=recorded 只记录不成交；否决 status=vetoed。
     """
     cfg = cfg or _f2_config()
-    stats = {"signals": 0, "vetoed": 0, "recorded": 0, "duplicates": 0}
+    stats = {"signals": 0, "vetoed": 0, "recorded": 0, "warnings": 0, "duplicates": 0}
     for (code, tf), raw in sorted(bars_by_key.items()):
         df = normalize_bars(raw)
         df = df[df["time"].dt.date <= date.fromisoformat(target_date)].reset_index(drop=True)
         if len(df) < 120:
             continue
-        _result, _events, signals, shadow = run_group_f(
-            code, tf, df, config=cfg, variant="F2")
+        signals, warnings, shadow = run_m_ma60(code, tf, df)
         for sig in signals:
             if str(sig.confirm_time)[:10] != target_date:
                 continue
@@ -78,6 +86,20 @@ def scan_signals(store, bars_by_key: dict, target_date: str,
                 stats["signals"] += 1
             else:
                 stats["recorded"] += 1
+        for w in warnings:
+            if str(w["confirm_time"])[:10] != target_date:
+                continue
+            sid = store.insert_signal({
+                "signal_date": target_date, "code": code, "timeframe": tf,
+                "direction": "sell", "reason": w["reason"],
+                "veto_reason": None, "reference_price": w["reference_price"],
+                "stop_price": None, "status": "recorded",
+                "event_key": w["event_key"], "confirm_time": w["confirm_time"],
+            })
+            if sid is None:
+                stats["duplicates"] += 1
+            else:
+                stats["warnings"] += 1
         for rec in shadow:
             if str(rec["confirm_time"])[:10] != target_date:
                 continue
@@ -87,7 +109,7 @@ def scan_signals(store, bars_by_key: dict, target_date: str,
                 "veto_reason": rec["filter_reason"],
                 "reference_price": rec["anchor_price"], "stop_price": None,
                 "status": "vetoed",
-                "event_key": f"F2|veto|{rec['confirm_time']}",
+                "event_key": rec["event_key"],
                 "confirm_time": rec["confirm_time"],
             })
             if sid is None:
@@ -95,6 +117,20 @@ def scan_signals(store, bars_by_key: dict, target_date: str,
             else:
                 stats["vetoed"] += 1
     return stats
+
+
+def expire_legacy_pending(store) -> int:
+    """规则切换：旧规则生成的 pending 信号作废（标记 expired，不成交）。
+
+    现有持仓不受影响，离场由 check_stop_loss 按新规则（黄下沿/虚笔止损）
+    重新判定。返回作废条数，>0 时日报注明且不走 duplicate_target 跳过。
+    """
+    n = 0
+    for sig in store.pending_signals():
+        if sig.get("reason") not in M_MA60_REASONS:
+            store.update_signal_status(sig["id"], "expired")
+            n += 1
+    return n
 
 
 def execute_pending(store, bars_by_key: dict, cfg: BacktestConfig | None = None) -> dict:
@@ -131,7 +167,10 @@ def execute_pending(store, bars_by_key: dict, cfg: BacktestConfig | None = None)
             fee = price * cfg.shares * cfg.fee_rate
             stop = sig.get("stop_price")
             cap = price * (1 - cfg.stop_cap_pct)
-            stop_price = max(float(stop), cap) if stop else cap
+            if sig.get("reason") == "virtual_up_delay1" and stop:
+                stop_price = float(stop)  # M_ma60 虚笔止损原样（回测无止损上限）
+            else:
+                stop_price = max(float(stop), cap) if stop else cap
             tid = store.insert_trade({
                 "signal_id": sig["id"], "code": code, "timeframe": tf,
                 "direction": "buy", "quantity": cfg.shares, "price": price,
@@ -173,27 +212,44 @@ def execute_pending(store, bars_by_key: dict, cfg: BacktestConfig | None = None)
 
 
 def check_stop_loss(store, bars_by_key: dict, cfg: BacktestConfig | None = None) -> int:
-    """持仓最新收盘跌破止损位 → 落一条 pending 卖出信号（次日开盘执行）。"""
-    cfg = cfg or _f2_config()
+    """实际持仓离场检查（M_ma60）：最新收盘跌破黄梯子下边缘，或跌破
+    持仓止损位（虚笔破坏止损）→ 落一条 pending 卖出（次日开盘执行）。
+
+    信号层状态机未覆盖的实际持仓（如切换规则前的旧持仓）也由此离场；
+    event_key 与 scan_signals 的离场信号同格式，同日重复触发靠唯一键去重。
+    """
     created = 0
+    pending_sell = {(s["code"], s["timeframe"]) for s in store.pending_signals()
+                    if s["direction"] == "sell"}
     for pos in store.all_positions():
+        if (pos["code"], pos["timeframe"]) in pending_sell:
+            continue
         raw = bars_by_key.get((pos["code"], pos["timeframe"]))
-        if raw is None or not pos.get("stop_price"):
+        if raw is None:
             continue
         df = normalize_bars(raw)
-        last = df.iloc[-1]
-        if float(last["close"]) < float(pos["stop_price"]):
-            sid = store.insert_signal({
-                "signal_date": str(last["time"])[:10], "code": pos["code"],
-                "timeframe": pos["timeframe"], "direction": "sell",
-                "reason": "stop_loss", "veto_reason": None,
-                "reference_price": float(last["close"]),
-                "stop_price": float(pos["stop_price"]), "status": "pending",
-                "event_key": f"stop|{pos['code']}|{pos['entry_date']}",
-                "confirm_time": str(last["time"]),
-            })
-            if sid is not None:
-                created += 1
+        data = prepare_indicators(df)
+        last = data.iloc[-1]
+        close = float(last["close"])
+        reason = None
+        if close < float(last["yellow_lower"]):
+            reason = "exit_below_yellow_lower"
+        elif pos.get("stop_price") and close < float(pos["stop_price"]):
+            reason = "exit_virtual_bi_broken_stop"
+        if reason is None:
+            continue
+        sid = store.insert_signal({
+            "signal_date": str(last["time"])[:10], "code": pos["code"],
+            "timeframe": pos["timeframe"], "direction": "sell",
+            "reason": reason, "veto_reason": None,
+            "reference_price": close,
+            "stop_price": float(pos["stop_price"]) if pos.get("stop_price") else None,
+            "status": "pending",
+            "event_key": f"M_ma60|{reason}|{last['time']}",
+            "confirm_time": str(last["time"]),
+        })
+        if sid is not None:
+            created += 1
     return created
 
 
@@ -226,9 +282,10 @@ def build_report(store, target_date: str, scan_stats: dict, exec_stats: dict) ->
     trades = store.trades_on(target_date)
     positions = store.all_positions()
     vetoed = [s for s in signals if s["status"] == "vetoed"]
-    lines = [f"dry-run 日报 {target_date}（B+F2，2H 执行 / 1H 记录）",
+    lines = [f"dry-run 日报 {target_date}（M_ma60，2H 执行 / 1H 记录）",
              f"新信号 {scan_stats.get('signals', 0)}，1H 记录 {scan_stats.get('recorded', 0)}，"
-             f"F2 否决 {scan_stats.get('vetoed', 0)}，执行成交 {exec_stats.get('executed', 0)}，"
+             f"预警 {scan_stats.get('warnings', 0)}，F2 否决 {scan_stats.get('vetoed', 0)}，"
+             f"执行成交 {exec_stats.get('executed', 0)}，"
              f"过期 {exec_stats.get('expired', 0)}，待执行 {exec_stats.get('waiting', 0)}"]
     if signals:
         lines.append("— 信号 —")
@@ -253,6 +310,9 @@ def build_report(store, target_date: str, scan_stats: dict, exec_stats: dict) ->
                      f"入场 {p['entry_date']}")
     if vetoed:
         lines.append(f"F2 否决 {len(vetoed)} 个（中枢上沿压力），影子跟踪见周度回顾。")
+    if scan_stats.get("legacy_expired"):
+        lines.append(f"规则切换 M_ma60：旧规则 pending 作废 {scan_stats['legacy_expired']} 条，"
+                     "现有持仓按新规则重新判定离场。")
     return "\n".join(lines)
 
 
@@ -302,10 +362,12 @@ def run_dryrun(target_date: str, switches: DryRunSwitches | None = None,
     _le = [d for d in _dates if d <= target_date]
     if _le:
         target_date = max(_le)
-    scan_stats = {"signals": 0, "vetoed": 0, "recorded": 0, "duplicates": 0}
+    scan_stats = {"signals": 0, "vetoed": 0, "recorded": 0, "warnings": 0,
+                  "legacy_expired": 0, "duplicates": 0}
     exec_stats = {"executed": 0, "expired": 0, "waiting": 0, "stop_loss": 0}
     if switches.scan:
-        scan_stats = scan_signals(store, bars, target_date)
+        scan_stats["legacy_expired"] = expire_legacy_pending(store)
+        scan_stats.update(scan_signals(store, bars, target_date))
         exec_stats["stop_loss"] = check_stop_loss(store, bars)
     if switches.execute:
         exec_stats.update(execute_pending(store, bars))
@@ -317,7 +379,8 @@ def run_dryrun(target_date: str, switches: DryRunSwitches | None = None,
         # 本次无新信号、无成交、无新止损时不重复发日报，记账幂等不受影响。
         # 零信号日无重复标记，仍会发日报（与首次零信号日报无法区分）。
         _new = (scan_stats.get("signals", 0) + scan_stats.get("recorded", 0)
-                + scan_stats.get("vetoed", 0))
+                + scan_stats.get("warnings", 0) + scan_stats.get("vetoed", 0)
+                + scan_stats.get("legacy_expired", 0))
         if (_new == 0 and scan_stats.get("duplicates", 0) > 0
                 and exec_stats.get("executed", 0) == 0
                 and exec_stats.get("stop_loss", 0) == 0):
@@ -329,7 +392,7 @@ def run_dryrun(target_date: str, switches: DryRunSwitches | None = None,
 
 
 def main():
-    p = argparse.ArgumentParser(description="期三 dry-run（B+F2，2H 执行/1H 记录）")
+    p = argparse.ArgumentParser(description="dry-run（M_ma60，2H 执行/1H 记录）")
     p.add_argument("--date", default=(date.today() - timedelta(days=1)).isoformat(),
                    help="扫描的美股交易日 YYYY-MM-DD，默认昨天")
     p.add_argument("--symbols", default=",".join(DEFAULT_SYMBOLS))
