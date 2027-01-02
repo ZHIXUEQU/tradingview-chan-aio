@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
-"""M_ma60 策略（2027-01-02 V2exact 定版：新止损严定义+入场虚笔条件，
-15 只 2H 回测 357 笔/+228.3%/年化 40.6%/回撤 -26.3%/胜率 32.8%）。
+"""M_ma60 策略（2027-01-02 存活3根定版：V2exact 入场虚笔须存活3根，
+15 只 2H 回测 340 笔/+235.1%/年化 41.5%/回撤 -25.9%/胜率 32.6%）。
 
 规则口径：
 - 入场：底分型（左1+中1+右1，chan.py 框架包含处理后 fx 标记，
   中1 为锚点即分型最低那根）锚点+2..+4 窗口内，向上虚笔
   candidate 首次出现根恰在窗口内（窗口起点不早于分型可知根），
-  就在该根入场；窗口内无新 candidate 放弃等下一底分型；期间
-  任一根收盘跌破锚点低点则作废。不判 MA60、不判 F2 中枢上沿
+  出现后须存活到第 3 根（出现根+2）仍未失效，才在第 3 根
+  入场；窗口内无新 candidate、期间 candidate 失效或任一根收盘
+  跌破锚点低点则放弃。不判 MA60、不判 F2 中枢上沿
   压力、不判黄下沿，不加阳K条件；
 - 止损窗口：锚点+2/+3/+4 三根内任一根收盘低于中1低点即止损，
   锚点+5 起止损失效（走远后破锚点不再离场）；
@@ -19,8 +20,9 @@
   （blue_lower < yellow_lower）；
   ③止损窗口内收盘破中1低点；
 - 预警只记录不离场：持仓中向下笔确认、收盘首次跌破蓝梯子下边缘、
-  神奇九转上涨计数（indicators_api._calc_td9_labels 同口径）到 7/8/9，
-  每段持仓每类只记首次。
+  神奇九转上涨计数（indicators_api._calc_td9_labels 同口径）到 7
+  （只保留 7，去掉 8/9）、顶分型中1锚点+2..+4 窗口内向下虚笔
+  candidate 首次出现，每段持仓每类只记首次。
 
 成交仍走 dry-run / broker 统一口径（信号根收盘确认、次一交易日开盘）。
 3m 虚笔预警是另一条线，逻辑与定义不在本文件、未改。
@@ -39,11 +41,12 @@ FRACTAL_OFFSET = 2
 STOP_WINDOW_END = 4  # 止损只在锚点+2..+4 判定，+5 起失效
 
 
-def _bottom_fractals(code, timeframe, df) -> list:
-    """逐根重放提取底分型：[(anchor_idx, anchor_low, known_idx)]。
+def _fractals(code, timeframe, df):
+    """逐根重放提取底/顶分型：(bottoms, tops)，元素 (anchor_idx, anchor_px, known_idx)。
 
     分型取 chan.py 框架包含处理后 KLC 的 fx 标记（与回测同口径），
-    锚点为分型 KLC 内最低价原始 K 线（中1），known 为 fx 首次出现的重放根。
+    底分型锚点为分型 KLC 内最低价原始 K 线（中1）、顶分型锚点为
+    最高价原始 K 线（中1），known 为 fx 首次出现的重放根。
     """
     from Chan import CChan
     from ChanConfig import CChanConfig
@@ -57,29 +60,37 @@ def _bottom_fractals(code, timeframe, df) -> list:
         code=code,
         data_src="custom:OfflineYFinanceIntradayCsvAPI.COfflineYFinance30MCsvAPI",
         lv_list=[kl], config=cfg)
-    seen, out = set(), []
+    seen, bottoms, tops = set(), [], []
     for i in range(len(df)):
         klu = _klu(df.loc[i])
         klu.set_idx(i)
         chan.trigger_load({kl: [klu]})
         for klc in chan.kl_datas[kl].lst[-4:]:
-            if klc.fx == FX_TYPE.BOTTOM:
-                key = (klc.idx, str(klc.time_begin))
+            if klc.fx in (FX_TYPE.BOTTOM, FX_TYPE.TOP):
+                key = (klc.idx, str(klc.time_begin), klc.fx)
                 if key in seen:
                     continue
                 seen.add(key)
-                anchor = min(klc.lst, key=lambda u: u.low)
-                out.append((int(anchor.idx), float(anchor.low), i))
-    return out
+                if klc.fx == FX_TYPE.BOTTOM:
+                    anchor = min(klc.lst, key=lambda u: u.low)
+                    bottoms.append((int(anchor.idx), float(anchor.low), i))
+                else:
+                    anchor = max(klc.lst, key=lambda u: u.high)
+                    tops.append((int(anchor.idx), float(anchor.high), i))
+    return bottoms, tops
 
 
-def _fractal_buy_triggers(df, fractals, up_cand_exact) -> dict:
-    """底分型+虚笔入场触发表 {trigger_idx: (anchor_idx, anchor_low)}。
+SURVIVE_BARS = 3  # candidate 须存活满 3 根（含首次出现根）才入场
 
-    V2exact：锚点+2..+4 窗口内（起点不早于分型可知根）向上虚笔
-    candidate 首次出现根恰在窗口内，就在该根入场；窗口内无新
-    candidate 放弃；期间（含触发根）收盘破锚点低点作废；
-    同根多分型取最后（最新锚点），与回测口径一致。
+
+def _fractal_buy_triggers(df, fractals, up_cand_events) -> dict:
+    """底分型+虚笔存活3根入场触发表 {trigger_idx: (anchor_idx, anchor_low)}。
+
+    锚点+2..+4 窗口内（起点不早于分型可知根）向上虚笔 candidate
+    首次出现后，须存活到第 3 根（出现根+2）仍未失效，才在第 3 根
+    入场；窗口内无新 candidate、期间 candidate 失效或收盘破锚点
+    低点则放弃；同根多分型取最后（最新锚点），与回测口径一致。
+    存活判定：invalid_idx 为空或晚于入场根（确认不算失效）。
     """
     buy = {}
     closes = df["close"].astype(float).tolist()
@@ -91,17 +102,39 @@ def _fractal_buy_triggers(df, fractals, up_cand_exact) -> dict:
             if any(closes[j] < anchor_low
                    for j in range(anchor_idx + 1, t + 1)):
                 break
-            if t in up_cand_exact:
-                buy[t] = (anchor_idx, anchor_low)
+            if t in up_cand_events:
+                entry = t + SURVIVE_BARS - 1
+                alive = any(e.invalid_idx is None or e.invalid_idx > entry
+                            for e in up_cand_events[t])
+                if (entry < len(df) and alive and not any(
+                        closes[j] < anchor_low
+                        for j in range(anchor_idx + 1, entry + 1))):
+                    buy[entry] = (anchor_idx, anchor_low)
                 break
     return buy
 
 
-def _up_candidate_exact_triggers(events) -> set:
-    """向上虚笔 candidate 首次出现根集合（与回测/3m bi_warn 同口径）。"""
-    return {e.candidate_idx for e in events
-            if e.kind == "bi" and e.direction == "up"
-            and e.candidate_idx is not None}
+def _up_candidate_events(events) -> dict:
+    """向上虚笔 candidate 首次出现根 -> 事件列表（与回测/3m bi_warn 同口径）。"""
+    out: dict = {}
+    for e in events:
+        if e.kind == "bi" and e.direction == "up" and e.candidate_idx is not None:
+            out.setdefault(e.candidate_idx, []).append(e)
+    return out
+
+
+def _top_fractal_warn_triggers(df, tops, down_cand) -> set:
+    """顶分型预警触发根集合：中1锚点+2..+4 窗口内向下虚笔首次出现根。"""
+    out = set()
+    for anchor_idx, _anchor_high, known_idx in tops:
+        start = max(anchor_idx + FRACTAL_OFFSET, known_idx)
+        for t in range(start, anchor_idx + STOP_WINDOW_END + 1):
+            if t >= len(df):
+                break
+            if t in down_cand:
+                out.add(t)
+                break
+    return out
 
 
 def _down_confirm_triggers(events) -> dict:
@@ -150,10 +183,11 @@ def run_m_ma60(code, timeframe, df, events=None):
     if events is None:
         events = replay_bars(code, tf, df)
     data = prepare_indicators(df)
-    buy_trig = _fractal_buy_triggers(df, _bottom_fractals(code, tf, df),
-                                     _up_candidate_exact_triggers(events))
+    bottoms, tops = _fractals(code, tf, df)
+    buy_trig = _fractal_buy_triggers(df, bottoms, _up_candidate_events(events))
     down_conf = _down_confirm_triggers(events)
     down_cand = _down_candidate_triggers(events)
+    top_warn = _top_fractal_warn_triggers(df, tops, down_cand)
     td = _td_up_counts(df)
 
     blue_upper = data["blue_upper"].astype(float).tolist()
@@ -217,15 +251,17 @@ def run_m_ma60(code, timeframe, df, events=None):
                 warn(i, "warn_down_bi_confirmed")
             if below_blue and not prev_below_blue:
                 warn(i, "warn_below_blue_lower")
-            if td[i] in (7, 8, 9):
-                warn(i, f"warn_td_up_{td[i]}")
+            if td[i] == 7:
+                warn(i, "warn_td_up_7")
+            if i in top_warn:
+                warn(i, "warn_top_fractal_down_virtual")
             prev_below_blue = below_blue
             continue
         prev_below_blue = below_blue
         if i in buy_trig:
             anchor_idx, anchor_low = buy_trig[i]
             stop_px = float(anchor_low)  # 止损窗口锚中1低点
-            emit("buy", i, "bottom_fractal_virtualbi", stop=stop_px,
+            emit("buy", i, "bottom_fractal_virtualbi_survive3", stop=stop_px,
                  key=f"{GROUP}|bottom_fractal_virtualbi|{df.loc[anchor_idx, 'time']}")
             in_pos = True
             warn_seen = set()
