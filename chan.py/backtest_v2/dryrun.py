@@ -142,8 +142,8 @@ def execute_pending(store, bars_by_key: dict, cfg: BacktestConfig | None = None)
 
     执行价 = 信号日之后第一根 2H bar 开盘价 ± 滑点；手续费 0.05%。
     一代码一仓位：已有持仓的 buy、空仓的 sell 直接过期。
-    止损检查：持仓收盘跌破止损位 → 生成次日开盘卖出（与回测口径一致），
-    由本函数在下一交易日 bar 出现时执行，exit_reason=stop_loss。
+    离场信号由 scan_signals / check_stop_loss 落 pending，本函数在
+    下一交易日 bar 出现时按开盘价执行。
     """
     cfg = cfg or _f2_config()
     stats = {"executed": 0, "expired": 0, "waiting": 0, "stop_loss": 0}
