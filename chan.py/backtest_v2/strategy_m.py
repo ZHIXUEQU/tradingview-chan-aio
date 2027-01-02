@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
-"""M_ma60 策略（2027-01-02 虚笔存活5根定版：锚点+2..+5窗口内向上虚笔首次出现根
-记入场信号、后续+5根不消失才确认成交，15 只 2H 回测 375 笔/+173.7%/
-年化 33.5%/回撤 -37.1%/胜率 30.1%）。
+"""M_ma60 策略（2027-01-02 虚笔存活5根+阳K蓝梯子金叉定版：锚点+2..+5窗口内
+向上虚笔首次出现根记入场信号且该根须阳K、收盘不低于蓝下沿、蓝整体在黄上方
+（blue_lower>yellow_upper），后续+5根不消失才确认成交，15 只 2H 回测
+81 笔/+35.1%/年化 9.0%/回撤 -20.8%/胜率 43.2%）。
 
 规则口径：
 - 入场：底分型（左1+中1+右1，chan.py 框架包含处理后 fx 标记，
@@ -10,8 +11,10 @@
   出现根记入场信号，后续+5根虚笔不消失（确认根=出现根+5）且
   期间收盘不破锚点低点才确认成交，成交为确认次一交易日开盘；
   窗口内无新 candidate、出现前/存活期内收盘跌破锚点低点或虚笔
-  消失则放弃。不判 MA60、不判 F2 中枢上沿压力、不判黄下沿，
-  不加阳K条件；
+  消失则放弃。入场K线（虚笔出现根）另须同时满足：阳K
+  （close>=open）、收盘在蓝色梯子内或上方（close>=blue_lower）、
+  蓝色梯子整体在黄色梯子上方金叉状态（blue_lower>yellow_upper）；
+  任一不满足放弃该分型。不判 MA60、不判 F2 中枢上沿压力；
 - 止损窗口：锚点+2/+3/+4 三根内任一根收盘低于中1低点即止损，
   锚点+5 起止损失效（走远后破锚点不再离场）；
 - 离场任一触发（同根归因顺序 死叉 > 向下虚笔 > 止损窗口）：
@@ -86,7 +89,7 @@ def _fractals(code, timeframe, df):
 
 
 
-def _fractal_buy_triggers(df, fractals, up_cand_events) -> dict:
+def _fractal_buy_triggers(df, data, fractals, up_cand_events) -> dict:
     """底分型+虚笔存活5根入场触发表 {确认根: (锚点, 锚点低点, 出现根)}。
 
     锚点+2..+5 窗口内（起点不早于分型可知根）向上虚笔 candidate
@@ -97,6 +100,9 @@ def _fractal_buy_triggers(df, fractals, up_cand_events) -> dict:
     """
     buy = {}
     closes = df["close"].astype(float).tolist()
+    opens = df["open"].astype(float).tolist()
+    blue_lower = data["blue_lower"].astype(float).tolist()
+    yellow_upper = data["yellow_upper"].astype(float).tolist()
     for anchor_idx, anchor_low, known_idx in fractals:
         start = max(anchor_idx + FRACTAL_OFFSET, known_idx)
         for t in range(start, anchor_idx + ENTRY_WINDOW_END + 1):
@@ -106,6 +112,10 @@ def _fractal_buy_triggers(df, fractals, up_cand_events) -> dict:
                    for j in range(anchor_idx + 1, t + 1)):
                 break
             if t in up_cand_events:
+                if not (closes[t] >= opens[t]
+                        and closes[t] >= blue_lower[t]
+                        and blue_lower[t] > yellow_upper[t]):
+                    break
                 entry = t + SURVIVE_BARS
                 alive = any(e.invalid_idx is None or e.invalid_idx > entry
                             for e in up_cand_events[t])
@@ -187,7 +197,7 @@ def run_m_ma60(code, timeframe, df, events=None):
         events = replay_bars(code, tf, df)
     data = prepare_indicators(df)
     bottoms, tops = _fractals(code, tf, df)
-    buy_trig = _fractal_buy_triggers(df, bottoms, _up_candidate_events(events))
+    buy_trig = _fractal_buy_triggers(df, data, bottoms, _up_candidate_events(events))
     down_conf = _down_confirm_triggers(events)
     down_cand = _down_candidate_triggers(events)
     top_warn = _top_fractal_warn_triggers(df, tops, down_cand)
@@ -272,8 +282,8 @@ def run_m_ma60(code, timeframe, df, events=None):
                 anchor_time=str(df.loc[appearance_idx, "time"]),
                 anchor_price=float(df.loc[appearance_idx, "close"]),
                 structure_stop=stop_px,
-                reason="bottom_fractal_virtualbi_survive5",
-                event_key=(f"{GROUP}|bottom_fractal_virtualbi_survive5|"
+                reason="bottom_fractal_virtualbi_survive5_yang_blue",
+                event_key=(f"{GROUP}|bottom_fractal_virtualbi_survive5_yang_blue|"
                            f"{df.loc[anchor_idx, 'time']}")))
             in_pos = True
             warn_seen = set()

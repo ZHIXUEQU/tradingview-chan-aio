@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""dry-run：M_ma60 虚笔存活5根规则（2027-01-02 定版，出现根记信号、+5根不消失确认）。
+"""dry-run：M_ma60 虚笔存活5根+阳K蓝梯子金叉规则（2027-01-02 定版）。
 
 - 入场：底分型中1锚点+2..+5 窗口内向上虚笔 candidate 首次出现根
   记入场信号，后续+5根不消失且期间收盘不破锚点低点才确认
   （确认根=出现根+5，成交确认次一交易日开盘；虚笔消失/破锚点
-  放弃，窗口内无新 candidate 放弃），不判 MA60/F2/黄下沿，
-  不加阳K条件；
+  放弃，窗口内无新 candidate 放弃）；入场K线另须阳K
+  （close>=open）、收盘>=蓝下沿、蓝整体在黄上方
+  （blue_lower>yellow_upper），不判 MA60/F2；
   止损窗口：锚点+2/+3/+4 内收盘破中1低点即止损，+5 起失效；
   离场任一触发：严定义死叉（蓝上沿跌破黄下沿边沿）、向下虚笔
   candidate 且蓝下沿在黄下沿下方、止损窗口内破锚点；
@@ -40,7 +41,7 @@ from .strategy_m import run_m_ma60
 
 EXEC_TIMEFRAME = "2H"
 # M_ma60 新规则信号 reason 白名单；不在名单内的 pending 为旧规则信号
-M_MA60_REASONS = {"bottom_fractal_virtualbi_survive5", "exit_death_cross",
+M_MA60_REASONS = {"bottom_fractal_virtualbi_survive5_yang_blue", "exit_death_cross",
                   "exit_down_virtual_blue_below", "stop_window_low"}
 RECORD_TIMEFRAMES = ["2H", "1H"]
 
@@ -175,7 +176,7 @@ def execute_pending(store, bars_by_key: dict, cfg: BacktestConfig | None = None)
             fee = price * cfg.shares * cfg.fee_rate
             stop = sig.get("stop_price")
             cap = price * (1 - cfg.stop_cap_pct)
-            if sig.get("reason") == "bottom_fractal_virtualbi_survive5" and stop:
+            if sig.get("reason") == "bottom_fractal_virtualbi_survive5_yang_blue" and stop:
                 stop_price = float(stop)  # 中1锚点止损原样（回测无止损上限）
             else:
                 stop_price = max(float(stop), cap) if stop else cap
@@ -290,7 +291,7 @@ def build_report(store, target_date: str, scan_stats: dict, exec_stats: dict) ->
     trades = store.trades_on(target_date)
     positions = store.all_positions()
     vetoed = [s for s in signals if s["status"] == "vetoed"]
-    lines = [f"dry-run 日报 {target_date}（M_ma60 虚笔存活5根，2H 执行 / 1H 记录）",
+    lines = [f"dry-run 日报 {target_date}（M_ma60 虚笔存活5根+阳K蓝梯子金叉，2H 执行 / 1H 记录）",
              f"新信号 {scan_stats.get('signals', 0)}，1H 记录 {scan_stats.get('recorded', 0)}，"
              f"预警 {scan_stats.get('warnings', 0)}，"
              f"执行成交 {exec_stats.get('executed', 0)}，"
@@ -319,7 +320,7 @@ def build_report(store, target_date: str, scan_stats: dict, exec_stats: dict) ->
     if vetoed:
         lines.append(f"否决 {len(vetoed)} 个。")
     if scan_stats.get("legacy_expired"):
-        lines.append(f"规则切换 M_ma60 虚笔存活5根（底分型+2..+5窗口内向上虚笔candidate首次出现根记信号、+5根不消失确认成交、止损窗口+2..+4、严定义死叉/向下虚笔离场、九转只留7+顶分型预警）：旧规则 pending 作废 {scan_stats['legacy_expired']} 条，"
+        lines.append(f"规则切换 M_ma60 虚笔存活5根+阳K蓝梯子金叉（底分型+2..+5窗口内向上虚笔candidate首次出现根记信号且该根阳K/收盘>=蓝下沿/蓝整体在黄上方、+5根不消失确认成交、止损窗口+2..+4、严定义死叉/向下虚笔离场、九转只留7+顶分型预警）：旧规则 pending 作废 {scan_stats['legacy_expired']} 条，"
                      "现有持仓按新规则重新判定。")
     return "\n".join(lines)
 
