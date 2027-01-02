@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""dry-run：M_ma60 虚笔存在+存活5根+阳K蓝梯子金叉规则（2027-01-02 定版）。
+"""dry-run：M_ma60 虚笔存在+存活2根+阳K蓝梯子金叉规则（2027-01-02 定版）。
 
 - 入场：底分型中1锚点+2起无上限、向上虚笔存在期间的触发根
-  记入场信号，后续+5根不消失且期间收盘不破锚点低点才确认
-  （确认根=出现根+5，成交确认次一交易日开盘；虚笔消失/破锚点
+  记入场信号，后续+2根不消失且期间收盘不破锚点低点才确认
+  （确认根=出现根+2，成交确认次一交易日开盘；虚笔消失/破锚点
   放弃，无满足根放弃）；入场K线另须阳K
   （close>=open）、收盘>=蓝下沿、蓝整体在黄上方
   （blue_lower>yellow_upper），不判 MA60/F2；
@@ -41,7 +41,7 @@ from .strategy_m import run_m_ma60
 
 EXEC_TIMEFRAME = "2H"
 # M_ma60 新规则信号 reason 白名单；不在名单内的 pending 为旧规则信号
-M_MA60_REASONS = {"bottom_fractal_virtualbi_nowindow_survive5_yang_blue", "exit_death_cross",
+M_MA60_REASONS = {"bottom_fractal_virtualbi_nowindow_survive2_yang_blue", "exit_death_cross",
                   "exit_down_virtual_blue_below", "stop_window_low"}
 RECORD_TIMEFRAMES = ["2H", "1H"]
 
@@ -56,7 +56,7 @@ class DryRunSwitches:
 def _f2_config() -> BacktestConfig:
     cfg = BacktestConfig()
     cfg.f1_enabled = False   # F1 负增量，砍
-    cfg.f2_enabled = False   # 存活5根版无 F2 否决
+    cfg.f2_enabled = False   # 存活2根版无 F2 否决
     cfg.f3_enabled = False   # F3 负增量，砍
     return cfg
 
@@ -176,7 +176,7 @@ def execute_pending(store, bars_by_key: dict, cfg: BacktestConfig | None = None)
             fee = price * cfg.shares * cfg.fee_rate
             stop = sig.get("stop_price")
             cap = price * (1 - cfg.stop_cap_pct)
-            if sig.get("reason") == "bottom_fractal_virtualbi_nowindow_survive5_yang_blue" and stop:
+            if sig.get("reason") == "bottom_fractal_virtualbi_nowindow_survive2_yang_blue" and stop:
                 stop_price = float(stop)  # 中1锚点止损原样（回测无止损上限）
             else:
                 stop_price = max(float(stop), cap) if stop else cap
@@ -221,7 +221,7 @@ def execute_pending(store, bars_by_key: dict, cfg: BacktestConfig | None = None)
 
 
 def check_stop_loss(store, bars_by_key: dict, cfg: BacktestConfig | None = None) -> int:
-    """实际持仓离场检查（存活5根版）：用策略状态机全历史重放重新判定。
+    """实际持仓离场检查（存活2根版）：用策略状态机全历史重放重新判定。
 
     策略段仍持仓（最后一信号为 buy）→ 继续持有，不生成卖出；
     策略已离场（最后一信号为 sell 且不早于持仓入场日）而实际持仓
@@ -291,7 +291,7 @@ def build_report(store, target_date: str, scan_stats: dict, exec_stats: dict) ->
     trades = store.trades_on(target_date)
     positions = store.all_positions()
     vetoed = [s for s in signals if s["status"] == "vetoed"]
-    lines = [f"dry-run 日报 {target_date}（M_ma60 虚笔存在+存活5根+阳K蓝梯子金叉，2H 执行 / 1H 记录）",
+    lines = [f"dry-run 日报 {target_date}（M_ma60 虚笔存在+存活2根+阳K蓝梯子金叉，2H 执行 / 1H 记录）",
              f"新信号 {scan_stats.get('signals', 0)}，1H 记录 {scan_stats.get('recorded', 0)}，"
              f"预警 {scan_stats.get('warnings', 0)}，"
              f"执行成交 {exec_stats.get('executed', 0)}，"
@@ -320,7 +320,7 @@ def build_report(store, target_date: str, scan_stats: dict, exec_stats: dict) ->
     if vetoed:
         lines.append(f"否决 {len(vetoed)} 个。")
     if scan_stats.get("legacy_expired"):
-        lines.append(f"规则切换 M_ma60 去窗口上限+虚笔存在+存活5根+阳K蓝梯子金叉（底分型+2起无上限、向上虚笔存在期间的触发根记信号且该根阳K/收盘>=蓝下沿/蓝整体在黄上方、+5根不消失确认成交、止损窗口+2..+4、严定义死叉/向下虚笔离场、九转只留7+顶分型预警）：旧规则 pending 作废 {scan_stats['legacy_expired']} 条，"
+        lines.append(f"规则切换 M_ma60 去窗口上限+虚笔存在+存活2根+阳K蓝梯子金叉（底分型+2起无上限、向上虚笔存在期间的触发根记信号且该根阳K/收盘>=蓝下沿/蓝整体在黄上方、+2根不消失确认成交、止损窗口+2..+4、严定义死叉/向下虚笔离场、九转只留7+顶分型预警）：旧规则 pending 作废 {scan_stats['legacy_expired']} 条，"
                      "现有持仓按新规则重新判定。")
     return "\n".join(lines)
 
