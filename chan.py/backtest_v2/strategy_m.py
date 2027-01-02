@@ -1,18 +1,19 @@
 # -*- coding: utf-8 -*-
-"""M_ma60 策略（2027-01-02 虚笔存在+存活5根+阳K蓝梯子金叉定版：锚点+2..+5窗口内
-任一根存在向上虚笔即可（不要求首次出现），触发根为窗口内首根同时满足阳K、
+"""M_ma60 策略（2027-01-02 去窗口上限+虚笔存在+存活5根+阳K蓝梯子金叉定版：锚点+2起无上限，
+向上虚笔存在期间首根同时满足阳K、
 收盘不低于蓝下沿、蓝整体在黄上方（blue_lower>yellow_upper）的根，
 后续+5根不消失才确认成交，15 只 2H 回测
-158 笔/+144.1%/年化 29.2%/回撤 -24.2%/胜率 43.7%）。
+168 笔/+140.2%/年化 28.6%/回撤 -20.8%/胜率 42.9%）。
 
 规则口径：
 - 入场：底分型（左1+中1+右1，chan.py 框架包含处理后 fx 标记，
-  中1 为锚点即分型最低那根）锚点+2..+5 窗口内（窗口起点不早于
-  分型可知根）任一根存在向上虚笔即可，不要求 candidate 在窗口内
-  首次出现；存在口径为最近一次 candidate 方向向上且未失效。触发根
-  为窗口内首根同时满足存在向上虚笔与下列入场K线条件的根，记入场
+  中1 为锚点即分型最低那根）锚点+2 起（不早于分型可知根）不再设
+  窗口上限，向上虚笔存在期间任一根即可，不要求 candidate 首次出现；
+  存在口径为最近一次 candidate 方向向上且未失效，虚笔消失或新底分型
+  锚点更新（下一底分型可知）则旧锚点作废。触发根为首根同时满足
+  存在向上虚笔与下列入场K线条件的根，记入场
   信号，后续+5根虚笔不消失（确认根=触发根+5）且期间收盘不破锚点
-  低点才确认成交，成交为确认次一交易日开盘；窗口内无满足根、
+  低点才确认成交，成交为确认次一交易日开盘；无满足根、
   触发前/存活期内收盘跌破锚点低点或虚笔消失则放弃。入场K线须：阳K
   （close>=open）、收盘在蓝色梯子内或上方（close>=blue_lower）、
   蓝色梯子整体在黄色梯子上方金叉状态（blue_lower>yellow_upper）；
@@ -46,7 +47,6 @@ from .strategy_b_v8 import prepare_indicators
 GROUP = "M_ma60"
 FRACTAL_OFFSET = 2
 STOP_WINDOW_END = 4  # 止损只在锚点+2..+4 判定，+5 起失效
-ENTRY_WINDOW_END = 5  # 入场窗口锚点+2..+5
 SURVIVE_BARS = 5  # 虚笔出现后须存活+5根不消失才确认
 
 
@@ -94,8 +94,9 @@ def _fractals(code, timeframe, df):
 def _fractal_buy_triggers(df, data, fractals, up_exists) -> dict:
     """底分型+虚笔存在入场触发表 {确认根: (锚点, 锚点低点, 触发根)}。
 
-    锚点+2..+5 窗口内（起点不早于分型可知根）任一根存在向上虚笔
-    即可，不要求首次出现；触发根为窗口内首根同时满足存在向上虚笔、
+    锚点+2 起（不早于分型可知根）无窗口上限，向上虚笔存在期间
+    任一根即可，不要求首次出现；虚笔消失或新底分型锚点更新（下一
+    底分型可知根到达）旧锚点作废。触发根为首根同时满足存在向上虚笔、
     阳K、收盘>=蓝下沿、蓝整体在黄上方的根，后续+5根虚笔不消失
     （invalid_idx 为空或晚于确认根）且期间收盘不破锚点低点，
     确认根=触发根+5；同根多分型取最后（最新锚点），与回测一致。
@@ -105,13 +106,15 @@ def _fractal_buy_triggers(df, data, fractals, up_exists) -> dict:
     opens = df["open"].astype(float).tolist()
     blue_lower = data["blue_lower"].astype(float).tolist()
     yellow_upper = data["yellow_upper"].astype(float).tolist()
-    for anchor_idx, anchor_low, known_idx in fractals:
+    ordered = sorted(fractals)
+    for k, (anchor_idx, anchor_low, known_idx) in enumerate(ordered):
         start = max(anchor_idx + FRACTAL_OFFSET, known_idx)
-        for t in range(start, anchor_idx + ENTRY_WINDOW_END + 1):
-            if t >= len(df):
-                break
-            if any(closes[j] < anchor_low
-                   for j in range(anchor_idx + 1, t + 1)):
+        end = ordered[k + 1][2] if k + 1 < len(ordered) else len(df)
+        if any(closes[j] < anchor_low
+               for j in range(anchor_idx + 1, start)):
+            continue
+        for t in range(start, min(end, len(df))):
+            if closes[t] < anchor_low:
                 break
             if (t in up_exists and closes[t] >= opens[t]
                     and closes[t] >= blue_lower[t]
@@ -295,8 +298,8 @@ def run_m_ma60(code, timeframe, df, events=None):
                 anchor_time=str(df.loc[appearance_idx, "time"]),
                 anchor_price=float(df.loc[appearance_idx, "close"]),
                 structure_stop=stop_px,
-                reason="bottom_fractal_virtualbi_exists_survive5_yang_blue",
-                event_key=(f"{GROUP}|bottom_fractal_virtualbi_exists_survive5_yang_blue|"
+                reason="bottom_fractal_virtualbi_nowindow_survive5_yang_blue",
+                event_key=(f"{GROUP}|bottom_fractal_virtualbi_nowindow_survive5_yang_blue|"
                            f"{df.loc[anchor_idx, 'time']}")))
             in_pos = True
             warn_seen = set()
