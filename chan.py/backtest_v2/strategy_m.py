@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
-"""M_ma60 策略（2027-01-02 存活3根定版：V2exact 入场虚笔须存活3根，
-15 只 2H 回测 340 笔/+235.1%/年化 41.5%/回撤 -25.9%/胜率 32.6%）。
+"""M_ma60 策略（2027-01-02 出现即入场定版：窗口内向上虚笔首次出现根
+即入场、不等存活，15 只 2H 回测 357 笔/+228.3%/年化 40.6%/
+回撤 -26.3%/胜率 32.8%）。
 
 规则口径：
 - 入场：底分型（左1+中1+右1，chan.py 框架包含处理后 fx 标记，
   中1 为锚点即分型最低那根）锚点+2..+4 窗口内，向上虚笔
   candidate 首次出现根恰在窗口内（窗口起点不早于分型可知根），
-  出现后须存活到第 3 根（出现根+2）仍未失效，才在第 3 根
-  入场；窗口内无新 candidate、期间 candidate 失效或任一根收盘
-  跌破锚点低点则放弃。不判 MA60、不判 F2 中枢上沿
+  出现根即入场信号、不等后续存活；窗口内无新 candidate 或
+  出现前任一根收盘跌破锚点低点则放弃。不判 MA60、不判 F2 中枢上沿
   压力、不判黄下沿，不加阳K条件；
 - 止损窗口：锚点+2/+3/+4 三根内任一根收盘低于中1低点即止损，
   锚点+5 起止损失效（走远后破锚点不再离场）；
@@ -80,17 +80,15 @@ def _fractals(code, timeframe, df):
     return bottoms, tops
 
 
-SURVIVE_BARS = 3  # candidate 须存活满 3 根（含首次出现根）才入场
 
 
 def _fractal_buy_triggers(df, fractals, up_cand_events) -> dict:
-    """底分型+虚笔存活3根入场触发表 {trigger_idx: (anchor_idx, anchor_low)}。
+    """底分型+虚笔出现即入场触发表 {trigger_idx: (anchor_idx, anchor_low)}。
 
     锚点+2..+4 窗口内（起点不早于分型可知根）向上虚笔 candidate
-    首次出现后，须存活到第 3 根（出现根+2）仍未失效，才在第 3 根
-    入场；窗口内无新 candidate、期间 candidate 失效或收盘破锚点
-    低点则放弃；同根多分型取最后（最新锚点），与回测口径一致。
-    存活判定：invalid_idx 为空或晚于入场根（确认不算失效）。
+    首次出现根即入场信号、不等存活；窗口内无新 candidate 或出现前
+    收盘破锚点低点则放弃；同根多分型取最后（最新锚点），与回测
+    口径一致。
     """
     buy = {}
     closes = df["close"].astype(float).tolist()
@@ -103,13 +101,7 @@ def _fractal_buy_triggers(df, fractals, up_cand_events) -> dict:
                    for j in range(anchor_idx + 1, t + 1)):
                 break
             if t in up_cand_events:
-                entry = t + SURVIVE_BARS - 1
-                alive = any(e.invalid_idx is None or e.invalid_idx > entry
-                            for e in up_cand_events[t])
-                if (entry < len(df) and alive and not any(
-                        closes[j] < anchor_low
-                        for j in range(anchor_idx + 1, entry + 1))):
-                    buy[entry] = (anchor_idx, anchor_low)
+                buy[t] = (anchor_idx, anchor_low)
                 break
     return buy
 
@@ -261,7 +253,7 @@ def run_m_ma60(code, timeframe, df, events=None):
         if i in buy_trig:
             anchor_idx, anchor_low = buy_trig[i]
             stop_px = float(anchor_low)  # 止损窗口锚中1低点
-            emit("buy", i, "bottom_fractal_virtualbi_survive3", stop=stop_px,
+            emit("buy", i, "bottom_fractal_virtualbi", stop=stop_px,
                  key=f"{GROUP}|bottom_fractal_virtualbi|{df.loc[anchor_idx, 'time']}")
             in_pos = True
             warn_seen = set()
