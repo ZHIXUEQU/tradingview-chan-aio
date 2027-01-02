@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
-"""dry-run：M_ma60 新止损严定义规则（2027-01-02 定版）。
+"""dry-run：M_ma60 V2exact 规则（2027-01-02 定版，新止损严定义+入场虚笔条件）。
 
-- 入场：底分型中1锚点后第2根触发（触发前收盘未破锚点低点），
-  不判 MA60/F2/黄下沿，不加阳K条件；
+- 入场：底分型中1锚点+2..+4 窗口内向上虚笔 candidate 首次出现根
+  恰在窗口内，就在该根入场（期间收盘破锚点低点作废，窗口内无新
+  candidate 放弃），不判 MA60/F2/黄下沿，不加阳K条件；
   止损窗口：锚点+2/+3/+4 内收盘破中1低点即止损，+5 起失效；
   离场任一触发：严定义死叉（蓝上沿跌破黄下沿边沿）、向下虚笔
   candidate 且蓝下沿在黄下沿下方、止损窗口内破锚点；
@@ -36,7 +37,7 @@ from .strategy_m import run_m_ma60
 
 EXEC_TIMEFRAME = "2H"
 # M_ma60 新规则信号 reason 白名单；不在名单内的 pending 为旧规则信号
-M_MA60_REASONS = {"bottom_fractal_plus2", "exit_death_cross",
+M_MA60_REASONS = {"bottom_fractal_virtualbi", "exit_death_cross",
                   "exit_down_virtual_blue_below", "stop_window_low"}
 RECORD_TIMEFRAMES = ["2H", "1H"]
 
@@ -51,7 +52,7 @@ class DryRunSwitches:
 def _f2_config() -> BacktestConfig:
     cfg = BacktestConfig()
     cfg.f1_enabled = False   # F1 负增量，砍
-    cfg.f2_enabled = False   # 新止损严定义版无 F2 否决
+    cfg.f2_enabled = False   # V2exact 版无 F2 否决
     cfg.f3_enabled = False   # F3 负增量，砍
     return cfg
 
@@ -171,7 +172,7 @@ def execute_pending(store, bars_by_key: dict, cfg: BacktestConfig | None = None)
             fee = price * cfg.shares * cfg.fee_rate
             stop = sig.get("stop_price")
             cap = price * (1 - cfg.stop_cap_pct)
-            if sig.get("reason") == "bottom_fractal_plus2" and stop:
+            if sig.get("reason") == "bottom_fractal_virtualbi" and stop:
                 stop_price = float(stop)  # 中1锚点止损原样（回测无止损上限）
             else:
                 stop_price = max(float(stop), cap) if stop else cap
@@ -216,7 +217,7 @@ def execute_pending(store, bars_by_key: dict, cfg: BacktestConfig | None = None)
 
 
 def check_stop_loss(store, bars_by_key: dict, cfg: BacktestConfig | None = None) -> int:
-    """实际持仓离场检查（新止损严定义）：用策略状态机全历史重放重新判定。
+    """实际持仓离场检查（V2exact）：用策略状态机全历史重放重新判定。
 
     策略段仍持仓（最后一信号为 buy）→ 继续持有，不生成卖出；
     策略已离场（最后一信号为 sell 且不早于持仓入场日）而实际持仓
@@ -286,7 +287,7 @@ def build_report(store, target_date: str, scan_stats: dict, exec_stats: dict) ->
     trades = store.trades_on(target_date)
     positions = store.all_positions()
     vetoed = [s for s in signals if s["status"] == "vetoed"]
-    lines = [f"dry-run 日报 {target_date}（M_ma60 新止损严定义，2H 执行 / 1H 记录）",
+    lines = [f"dry-run 日报 {target_date}（M_ma60 V2exact，2H 执行 / 1H 记录）",
              f"新信号 {scan_stats.get('signals', 0)}，1H 记录 {scan_stats.get('recorded', 0)}，"
              f"预警 {scan_stats.get('warnings', 0)}，"
              f"执行成交 {exec_stats.get('executed', 0)}，"
@@ -315,7 +316,7 @@ def build_report(store, target_date: str, scan_stats: dict, exec_stats: dict) ->
     if vetoed:
         lines.append(f"否决 {len(vetoed)} 个。")
     if scan_stats.get("legacy_expired"):
-        lines.append(f"规则切换 M_ma60 新止损严定义（底分型+2入场、止损窗口+2..+4、严定义死叉/向下虚笔离场）：旧规则 pending 作废 {scan_stats['legacy_expired']} 条，"
+        lines.append(f"规则切换 M_ma60 V2exact（底分型+2..+4窗口内向上虚笔candidate首次出现入场、止损窗口+2..+4、严定义死叉/向下虚笔离场）：旧规则 pending 作废 {scan_stats['legacy_expired']} 条，"
                      "现有持仓按新规则重新判定。")
     return "\n".join(lines)
 

@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
-"""M_ma60 策略（2027-01-02 新止损严定义定版，15 只 2H 回测
-728 笔/+232.9%/年化 41.2%/回撤 -43.5%/胜率 37.9%）。
+"""M_ma60 策略（2027-01-02 V2exact 定版：新止损严定义+入场虚笔条件，
+15 只 2H 回测 357 笔/+228.3%/年化 40.6%/回撤 -26.3%/胜率 32.8%）。
 
 规则口径：
 - 入场：底分型（左1+中1+右1，chan.py 框架包含处理后 fx 标记，
-  中1 为锚点即分型最低那根）后第 2 根触发（右1+额外1根），
-  触发根 = max(锚点+2, 分型可知根)；触发前任一根收盘跌破锚点
-  低点则不触发。不判 MA60、不判 F2 中枢上沿压力、不判黄下沿，
-  不加阳K条件；
+  中1 为锚点即分型最低那根）锚点+2..+4 窗口内，向上虚笔
+  candidate 首次出现根恰在窗口内（窗口起点不早于分型可知根），
+  就在该根入场；窗口内无新 candidate 放弃等下一底分型；期间
+  任一根收盘跌破锚点低点则作废。不判 MA60、不判 F2 中枢上沿
+  压力、不判黄下沿，不加阳K条件；
 - 止损窗口：锚点+2/+3/+4 三根内任一根收盘低于中1低点即止损，
   锚点+5 起止损失效（走远后破锚点不再离场）；
 - 离场任一触发（同根归因顺序 死叉 > 向下虚笔 > 止损窗口）：
@@ -72,22 +73,35 @@ def _bottom_fractals(code, timeframe, df) -> list:
     return out
 
 
-def _fractal_buy_triggers(df, fractals) -> dict:
-    """底分型+2 触发表 {trigger_idx: (anchor_idx, anchor_low)}。
+def _fractal_buy_triggers(df, fractals, up_cand_exact) -> dict:
+    """底分型+虚笔入场触发表 {trigger_idx: (anchor_idx, anchor_low)}。
 
-    触发根 = max(锚点+2, 分型可知根)；触发前（含触发根）收盘破锚点
-    低点不触发；同根多分型取最后（最新锚点），与回测口径一致。
+    V2exact：锚点+2..+4 窗口内（起点不早于分型可知根）向上虚笔
+    candidate 首次出现根恰在窗口内，就在该根入场；窗口内无新
+    candidate 放弃；期间（含触发根）收盘破锚点低点作废；
+    同根多分型取最后（最新锚点），与回测口径一致。
     """
     buy = {}
     closes = df["close"].astype(float).tolist()
     for anchor_idx, anchor_low, known_idx in fractals:
-        t = max(anchor_idx + FRACTAL_OFFSET, known_idx)
-        if t >= len(df):
-            continue
-        if any(closes[j] < anchor_low for j in range(anchor_idx + 1, t + 1)):
-            continue
-        buy[t] = (anchor_idx, anchor_low)
+        start = max(anchor_idx + FRACTAL_OFFSET, known_idx)
+        for t in range(start, anchor_idx + STOP_WINDOW_END + 1):
+            if t >= len(df):
+                break
+            if any(closes[j] < anchor_low
+                   for j in range(anchor_idx + 1, t + 1)):
+                break
+            if t in up_cand_exact:
+                buy[t] = (anchor_idx, anchor_low)
+                break
     return buy
+
+
+def _up_candidate_exact_triggers(events) -> set:
+    """向上虚笔 candidate 首次出现根集合（与回测/3m bi_warn 同口径）。"""
+    return {e.candidate_idx for e in events
+            if e.kind == "bi" and e.direction == "up"
+            and e.candidate_idx is not None}
 
 
 def _down_confirm_triggers(events) -> dict:
@@ -136,7 +150,8 @@ def run_m_ma60(code, timeframe, df, events=None):
     if events is None:
         events = replay_bars(code, tf, df)
     data = prepare_indicators(df)
-    buy_trig = _fractal_buy_triggers(df, _bottom_fractals(code, tf, df))
+    buy_trig = _fractal_buy_triggers(df, _bottom_fractals(code, tf, df),
+                                     _up_candidate_exact_triggers(events))
     down_conf = _down_confirm_triggers(events)
     down_cand = _down_candidate_triggers(events)
     td = _td_up_counts(df)
@@ -210,8 +225,8 @@ def run_m_ma60(code, timeframe, df, events=None):
         if i in buy_trig:
             anchor_idx, anchor_low = buy_trig[i]
             stop_px = float(anchor_low)  # 止损窗口锚中1低点
-            emit("buy", i, "bottom_fractal_plus2", stop=stop_px,
-                 key=f"{GROUP}|bottom_fractal_plus2|{df.loc[anchor_idx, 'time']}")
+            emit("buy", i, "bottom_fractal_virtualbi", stop=stop_px,
+                 key=f"{GROUP}|bottom_fractal_virtualbi|{df.loc[anchor_idx, 'time']}")
             in_pos = True
             warn_seen = set()
     return signals, warnings, []
