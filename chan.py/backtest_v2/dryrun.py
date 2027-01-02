@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
-"""dry-run：M_ma60 规则（2027-01-01 定版，替代 B+F2）。
+"""dry-run：M_ma60 C4 规则（2027-01-02 定版，底分型+4 入场 + 新止损）。
 
-- 入场：底分型虚笔+推迟1根未破坏且收盘>MA60且>黄梯子下边缘，F2 中枢上沿否决保留；
-  离场：收盘跌破黄梯子下边缘，虚笔破坏止损保留；
+- 入场：底分型锚点后第4根触发（触发前收盘未破锚点低点）且收盘>MA60
+  且>黄梯子下边缘，F2 中枢上沿否决保留；
+  离场全不变：收盘跌破黄梯子下边缘，底分型破坏止损（收盘破锚点低点）；
   向下笔确认/破蓝梯子下方/神奇九转7-9 只记录预警不离场。
 
 - 周期：2H 执行，1H 只记录不执行；15 只默认名单；每只 10 股一仓位。
@@ -33,7 +34,7 @@ from .strategy_m import run_m_ma60
 
 EXEC_TIMEFRAME = "2H"
 # M_ma60 新规则信号 reason 白名单；不在名单内的 pending 为旧规则信号
-M_MA60_REASONS = {"virtual_up_delay1", "exit_below_yellow_lower",
+M_MA60_REASONS = {"bottom_fractal_plus4", "exit_below_yellow_lower",
                   "exit_virtual_bi_broken_stop"}
 RECORD_TIMEFRAMES = ["2H", "1H"]
 
@@ -122,7 +123,7 @@ def scan_signals(store, bars_by_key: dict, target_date: str,
 def expire_legacy_pending(store) -> int:
     """规则切换：旧规则生成的 pending 信号作废（标记 expired，不成交）。
 
-    现有持仓不受影响，离场由 check_stop_loss 按新规则（黄下沿/虚笔止损）
+    现有持仓不受影响，离场由 check_stop_loss 按现行离场规则（黄下沿/锚点止损）
     重新判定。返回作废条数，>0 时日报注明且不走 duplicate_target 跳过。
     """
     n = 0
@@ -167,8 +168,8 @@ def execute_pending(store, bars_by_key: dict, cfg: BacktestConfig | None = None)
             fee = price * cfg.shares * cfg.fee_rate
             stop = sig.get("stop_price")
             cap = price * (1 - cfg.stop_cap_pct)
-            if sig.get("reason") == "virtual_up_delay1" and stop:
-                stop_price = float(stop)  # M_ma60 虚笔止损原样（回测无止损上限）
+            if sig.get("reason") == "bottom_fractal_plus4" and stop:
+                stop_price = float(stop)  # C4 底分型锚点止损原样（回测无止损上限）
             else:
                 stop_price = max(float(stop), cap) if stop else cap
             tid = store.insert_trade({
@@ -212,8 +213,8 @@ def execute_pending(store, bars_by_key: dict, cfg: BacktestConfig | None = None)
 
 
 def check_stop_loss(store, bars_by_key: dict, cfg: BacktestConfig | None = None) -> int:
-    """实际持仓离场检查（M_ma60）：最新收盘跌破黄梯子下边缘，或跌破
-    持仓止损位（虚笔破坏止损）→ 落一条 pending 卖出（次日开盘执行）。
+    """实际持仓离场检查（M_ma60，离场口径不变）：最新收盘跌破黄梯子下边缘，或跌破
+    持仓止损位（底分型锚点止损）→ 落一条 pending 卖出（次日开盘执行）。
 
     信号层状态机未覆盖的实际持仓（如切换规则前的旧持仓）也由此离场；
     event_key 与 scan_signals 的离场信号同格式，同日重复触发靠唯一键去重。
@@ -282,7 +283,7 @@ def build_report(store, target_date: str, scan_stats: dict, exec_stats: dict) ->
     trades = store.trades_on(target_date)
     positions = store.all_positions()
     vetoed = [s for s in signals if s["status"] == "vetoed"]
-    lines = [f"dry-run 日报 {target_date}（M_ma60，2H 执行 / 1H 记录）",
+    lines = [f"dry-run 日报 {target_date}（M_ma60 C4，2H 执行 / 1H 记录）",
              f"新信号 {scan_stats.get('signals', 0)}，1H 记录 {scan_stats.get('recorded', 0)}，"
              f"预警 {scan_stats.get('warnings', 0)}，F2 否决 {scan_stats.get('vetoed', 0)}，"
              f"执行成交 {exec_stats.get('executed', 0)}，"
@@ -311,8 +312,8 @@ def build_report(store, target_date: str, scan_stats: dict, exec_stats: dict) ->
     if vetoed:
         lines.append(f"F2 否决 {len(vetoed)} 个（中枢上沿压力），影子跟踪见周度回顾。")
     if scan_stats.get("legacy_expired"):
-        lines.append(f"规则切换 M_ma60：旧规则 pending 作废 {scan_stats['legacy_expired']} 条，"
-                     "现有持仓按新规则重新判定离场。")
+        lines.append(f"规则切换 M_ma60 C4（底分型+4入场+新止损，离场不变）：旧规则 pending 作废 {scan_stats['legacy_expired']} 条，"
+                     "现有持仓按现行离场规则重新判定。")
     return "\n".join(lines)
 
 

@@ -1,16 +1,18 @@
 # -*- coding: utf-8 -*-
-"""M_ma60 策略（2027-01-01 定版，七轮变体回测验证：2H +135.5%/-16.0%）。
+"""M_ma60 策略（2027-01-02 C4 定版：底分型+4 入场 + 新止损，
+15 只 2H 回测 608 笔/+142.2%/-25.5%/胜率 33.2%）。
 
-规则与回测脚本 run_variants6.py / run_variants7.py 口径一致：
-- 入场：底分型虚笔（向上笔 candidate 首次出现）推迟 1 根 K 线、
-  该根收盘前未失效（invalid_idx > candidate+1 或未失效），触发根收盘
-  > MA60 且 > 黄梯子下边缘（2027-01-01 晚加黄下沿过滤：入场时已在
-  黄下沿下方会同日触发破黄离场、从未真正持有）；
+规则口径：
+- 入场：底分型（chan.py 框架包含处理后 fx 标记，锚点为分型最低那根）
+  后第 4 根触发，触发根 = max(锚点+4, 分型可知根)；触发前任一根
+  收盘跌破锚点低点则不触发；触发根收盘 > MA60 且 > 黄梯子下边缘
+  （黄下沿过滤：入场时已在黄下沿下方会同日触发破黄离场）。
+  虚笔 candidate 时点中位滞后锚点 7 根、太晚，2027-01-02 改底分型结构；
 - F2 否决：入场价贴近中枢上沿压力未突破（quality 否决
   near_zg_pressure_unconfirmed_breakout）→ 跳过本次入场，本段持仓
   周期内不再入场，等离场信号后恢复（同回测 apply_f2）；
-- 离场：收盘跌破黄梯子下边缘；虚笔破坏止损（收盘跌破入场虚笔
-  底分型最低价 = anchor_idx..入场根 low 最小值）保留，黄下沿优先；
+- 离场：收盘跌破黄梯子下边缘；底分型破坏止损（收盘跌破入场底分型
+  锚点低点，只锚锚点那根 low）保留，黄下沿优先；
 - 预警只记录不离场：持仓中向下笔确认、收盘首次跌破蓝梯子下边缘、
   神奇九转上涨计数（indicators_api._calc_td9_labels 同口径）到 7/8/9，
   每段持仓每类只记首次。
@@ -24,22 +26,62 @@ import pandas as pd
 from .broker import normalize_bars
 from .events import Signal
 from .quality import grade_quality
-from .replay import replay_bars
+from .replay import KL_TYPE_MAP, _klu, replay_bars
 from .strategy_b_v8 import prepare_indicators
 
 GROUP = "M_ma60"
+FRACTAL_OFFSET = 4
 
 
-def _virt_buy_triggers(events) -> dict:
-    """向上虚笔 candidate+1 触发表（推迟 1 根、未破坏才算）。"""
+def _bottom_fractals(code, timeframe, df) -> list:
+    """逐根重放提取底分型：[(anchor_idx, anchor_low, known_idx)]。
+
+    分型取 chan.py 框架包含处理后 KLC 的 fx 标记（与回测同口径），
+    锚点为分型 KLC 内最低价原始 K 线，known 为 fx 首次出现的重放根。
+    """
+    from Chan import CChan
+    from ChanConfig import CChanConfig
+    from Common.CEnum import FX_TYPE
+    from shared_chan_config import DEFAULT_CHAN_CONFIG
+
+    cfg = CChanConfig(dict(DEFAULT_CHAN_CONFIG))
+    cfg.trigger_step = True
+    kl = KL_TYPE_MAP[timeframe.upper()]
+    chan = CChan(
+        code=code,
+        data_src="custom:OfflineYFinanceIntradayCsvAPI.COfflineYFinance30MCsvAPI",
+        lv_list=[kl], config=cfg)
+    seen, out = set(), []
+    for i in range(len(df)):
+        klu = _klu(df.loc[i])
+        klu.set_idx(i)
+        chan.trigger_load({kl: [klu]})
+        for klc in chan.kl_datas[kl].lst[-4:]:
+            if klc.fx == FX_TYPE.BOTTOM:
+                key = (klc.idx, str(klc.time_begin))
+                if key in seen:
+                    continue
+                seen.add(key)
+                anchor = min(klc.lst, key=lambda u: u.low)
+                out.append((int(anchor.idx), float(anchor.low), i))
+    return out
+
+
+def _fractal_buy_triggers(df, fractals) -> dict:
+    """底分型+4 触发表 {trigger_idx: (anchor_idx, anchor_low)}。
+
+    触发根 = max(锚点+4, 分型可知根)；触发前收盘破锚点低点不触发；
+    同根多分型取最后（最新锚点），与回测口径一致。
+    """
     buy = {}
-    for e in events:
-        if e.kind != "bi" or e.candidate_idx is None or e.direction != "up":
+    closes = df["close"].astype(float).tolist()
+    for anchor_idx, anchor_low, known_idx in fractals:
+        t = max(anchor_idx + FRACTAL_OFFSET, known_idx)
+        if t >= len(df):
             continue
-        t = e.candidate_idx + 1
-        if e.invalid_idx is not None and e.invalid_idx <= t:
+        if any(closes[j] < anchor_low for j in range(anchor_idx + 1, t + 1)):
             continue
-        buy[t] = e
+        buy[t] = (anchor_idx, anchor_low)
     return buy
 
 
@@ -82,7 +124,7 @@ def run_m_ma60(code, timeframe, df, events=None):
     if events is None:
         events = replay_bars(code, tf, df)
     data = prepare_indicators(df)
-    buy_trig = _virt_buy_triggers(events)
+    buy_trig = _fractal_buy_triggers(df, _bottom_fractals(code, tf, df))
     down_conf = _down_confirm_triggers(events)
     td = _td_up_counts(df)
 
@@ -145,10 +187,10 @@ def run_m_ma60(code, timeframe, df, events=None):
             if not (pd.notna(r["yellow_lower"])
                     and close > float(r["yellow_lower"])):
                 continue
-            e = buy_trig[i]
-            a = e.anchor_idx if e.anchor_idx is not None else i
-            stop_px = float(df.loc[max(a, 0):i, "low"].min())
-            emit("buy", i, "virtual_up_delay1", stop=stop_px, key=e.key)
+            anchor_idx, anchor_low = buy_trig[i]
+            stop_px = float(anchor_low)  # 新止损：只锚底分型锚点低点
+            emit("buy", i, "bottom_fractal_plus4", stop=stop_px,
+                 key=f"{GROUP}|bottom_fractal_plus4|{df.loc[anchor_idx, 'time']}")
             in_pos = True
             warn_seen = set()
             cur_warnings = []
