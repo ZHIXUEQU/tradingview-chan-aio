@@ -1,15 +1,17 @@
 # -*- coding: utf-8 -*-
-"""M_ma60 策略（2027-01-02 窗口+5出现即入场定版：锚点+2..+5窗口内向上虚笔首次出现根
-即入场、不等存活，15 只 2H 回测 430 笔/+200.4%/年化 37.1%/
-回撤 -29.1%/胜率 31.9%）。
+"""M_ma60 策略（2027-01-02 虚笔存活5根定版：锚点+2..+5窗口内向上虚笔首次出现根
+记入场信号、后续+5根不消失才确认成交，15 只 2H 回测 375 笔/+173.7%/
+年化 33.5%/回撤 -37.1%/胜率 30.1%）。
 
 规则口径：
 - 入场：底分型（左1+中1+右1，chan.py 框架包含处理后 fx 标记，
   中1 为锚点即分型最低那根）锚点+2..+5 窗口内，向上虚笔
   candidate 首次出现根恰在窗口内（窗口起点不早于分型可知根），
-  出现根即入场信号、不等后续存活；窗口内无新 candidate 或
-  出现前任一根收盘跌破锚点低点则放弃。不判 MA60、不判 F2 中枢上沿
-  压力、不判黄下沿，不加阳K条件；
+  出现根记入场信号，后续+5根虚笔不消失（确认根=出现根+5）且
+  期间收盘不破锚点低点才确认成交，成交为确认次一交易日开盘；
+  窗口内无新 candidate、出现前/存活期内收盘跌破锚点低点或虚笔
+  消失则放弃。不判 MA60、不判 F2 中枢上沿压力、不判黄下沿，
+  不加阳K条件；
 - 止损窗口：锚点+2/+3/+4 三根内任一根收盘低于中1低点即止损，
   锚点+5 起止损失效（走远后破锚点不再离场）；
 - 离场任一触发（同根归因顺序 死叉 > 向下虚笔 > 止损窗口）：
@@ -40,6 +42,7 @@ GROUP = "M_ma60"
 FRACTAL_OFFSET = 2
 STOP_WINDOW_END = 4  # 止损只在锚点+2..+4 判定，+5 起失效
 ENTRY_WINDOW_END = 5  # 入场窗口锚点+2..+5
+SURVIVE_BARS = 5  # 虚笔出现后须存活+5根不消失才确认
 
 
 def _fractals(code, timeframe, df):
@@ -84,12 +87,13 @@ def _fractals(code, timeframe, df):
 
 
 def _fractal_buy_triggers(df, fractals, up_cand_events) -> dict:
-    """底分型+虚笔出现即入场触发表 {trigger_idx: (anchor_idx, anchor_low)}。
+    """底分型+虚笔存活5根入场触发表 {确认根: (锚点, 锚点低点, 出现根)}。
 
     锚点+2..+5 窗口内（起点不早于分型可知根）向上虚笔 candidate
-    首次出现根即入场信号、不等存活；窗口内无新 candidate 或出现前
-    收盘破锚点低点则放弃；同根多分型取最后（最新锚点），与回测
-    口径一致。
+    首次出现根记信号，后续+5根不消失（invalid_idx 为空或晚于
+    确认根）且期间收盘不破锚点低点，确认根=出现根+5 触发；
+    窗口内无新 candidate 或破锚点/虚笔消失则放弃；同根多分型
+    取最后（最新锚点），与回测口径一致。
     """
     buy = {}
     closes = df["close"].astype(float).tolist()
@@ -102,7 +106,13 @@ def _fractal_buy_triggers(df, fractals, up_cand_events) -> dict:
                    for j in range(anchor_idx + 1, t + 1)):
                 break
             if t in up_cand_events:
-                buy[t] = (anchor_idx, anchor_low)
+                entry = t + SURVIVE_BARS
+                alive = any(e.invalid_idx is None or e.invalid_idx > entry
+                            for e in up_cand_events[t])
+                if (entry < len(df) and alive and not any(
+                        closes[j] < anchor_low
+                        for j in range(anchor_idx + 1, entry + 1))):
+                    buy[entry] = (anchor_idx, anchor_low, t)
                 break
     return buy
 
@@ -252,10 +262,19 @@ def run_m_ma60(code, timeframe, df, events=None):
             continue
         prev_below_blue = below_blue
         if i in buy_trig:
-            anchor_idx, anchor_low = buy_trig[i]
+            anchor_idx, anchor_low, appearance_idx = buy_trig[i]
             stop_px = float(anchor_low)  # 止损窗口锚中1低点
-            emit("buy", i, "bottom_fractal_virtualbi_w5", stop=stop_px,
-                 key=f"{GROUP}|bottom_fractal_virtualbi_w5|{df.loc[anchor_idx, 'time']}")
+            # confirm_idx 为存活确认根（成交次日开盘），anchor_* 记虚笔出现根
+            signals.append(Signal(
+                code=code, timeframe=tf, group=GROUP, action="buy",
+                confirm_idx=i, confirm_time=str(df.loc[i, "time"]),
+                anchor_idx=appearance_idx,
+                anchor_time=str(df.loc[appearance_idx, "time"]),
+                anchor_price=float(df.loc[appearance_idx, "close"]),
+                structure_stop=stop_px,
+                reason="bottom_fractal_virtualbi_survive5",
+                event_key=(f"{GROUP}|bottom_fractal_virtualbi_survive5|"
+                           f"{df.loc[anchor_idx, 'time']}")))
             in_pos = True
             warn_seen = set()
     return signals, warnings, []
