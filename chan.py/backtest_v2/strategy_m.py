@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""M_ma60 策略（2027-01-02 出现即入场定版：窗口内向上虚笔首次出现根
-即入场、不等存活，15 只 2H 回测 357 笔/+228.3%/年化 40.6%/
-回撤 -26.3%/胜率 32.8%）。
+"""M_ma60 策略（2027-01-02 窗口+5出现即入场定版：锚点+2..+5窗口内向上虚笔首次出现根
+即入场、不等存活，15 只 2H 回测 430 笔/+200.4%/年化 37.1%/
+回撤 -29.1%/胜率 31.9%）。
 
 规则口径：
 - 入场：底分型（左1+中1+右1，chan.py 框架包含处理后 fx 标记，
-  中1 为锚点即分型最低那根）锚点+2..+4 窗口内，向上虚笔
+  中1 为锚点即分型最低那根）锚点+2..+5 窗口内，向上虚笔
   candidate 首次出现根恰在窗口内（窗口起点不早于分型可知根），
   出现根即入场信号、不等后续存活；窗口内无新 candidate 或
   出现前任一根收盘跌破锚点低点则放弃。不判 MA60、不判 F2 中枢上沿
@@ -39,6 +39,7 @@ from .strategy_b_v8 import prepare_indicators
 GROUP = "M_ma60"
 FRACTAL_OFFSET = 2
 STOP_WINDOW_END = 4  # 止损只在锚点+2..+4 判定，+5 起失效
+ENTRY_WINDOW_END = 5  # 入场窗口锚点+2..+5
 
 
 def _fractals(code, timeframe, df):
@@ -85,7 +86,7 @@ def _fractals(code, timeframe, df):
 def _fractal_buy_triggers(df, fractals, up_cand_events) -> dict:
     """底分型+虚笔出现即入场触发表 {trigger_idx: (anchor_idx, anchor_low)}。
 
-    锚点+2..+4 窗口内（起点不早于分型可知根）向上虚笔 candidate
+    锚点+2..+5 窗口内（起点不早于分型可知根）向上虚笔 candidate
     首次出现根即入场信号、不等存活；窗口内无新 candidate 或出现前
     收盘破锚点低点则放弃；同根多分型取最后（最新锚点），与回测
     口径一致。
@@ -94,7 +95,7 @@ def _fractal_buy_triggers(df, fractals, up_cand_events) -> dict:
     closes = df["close"].astype(float).tolist()
     for anchor_idx, anchor_low, known_idx in fractals:
         start = max(anchor_idx + FRACTAL_OFFSET, known_idx)
-        for t in range(start, anchor_idx + STOP_WINDOW_END + 1):
+        for t in range(start, anchor_idx + ENTRY_WINDOW_END + 1):
             if t >= len(df):
                 break
             if any(closes[j] < anchor_low
@@ -253,8 +254,8 @@ def run_m_ma60(code, timeframe, df, events=None):
         if i in buy_trig:
             anchor_idx, anchor_low = buy_trig[i]
             stop_px = float(anchor_low)  # 止损窗口锚中1低点
-            emit("buy", i, "bottom_fractal_virtualbi", stop=stop_px,
-                 key=f"{GROUP}|bottom_fractal_virtualbi|{df.loc[anchor_idx, 'time']}")
+            emit("buy", i, "bottom_fractal_virtualbi_w5", stop=stop_px,
+                 key=f"{GROUP}|bottom_fractal_virtualbi_w5|{df.loc[anchor_idx, 'time']}")
             in_pos = True
             warn_seen = set()
     return signals, warnings, []
